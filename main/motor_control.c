@@ -17,8 +17,8 @@ static const char *TAG = "MOTOR";
 // ========== LEDC 配置 ==========
 #define LEDC_TIMER LEDC_TIMER_0
 #define LEDC_MODE LEDC_LOW_SPEED_MODE
-#define LEDC_FREQ_HZ 5000
-#define LEDC_DUTY_RES LEDC_TIMER_8_BIT // 0-255
+#define LEDC_FREQ_HZ 20000               // 20kHz，超出人耳可听范围，减小电机啸叫
+#define LEDC_DUTY_RES LEDC_TIMER_8_BIT   // 0-255（20kHz 下 80MHz APB 最高可支持 11 位，8 位余量充足）
 
 #define CH_M1_FWD LEDC_CHANNEL_0
 #define CH_M1_REV LEDC_CHANNEL_1
