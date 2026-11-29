@@ -55,8 +55,8 @@ static uint8_t accel_range = ACCEL_RANGE_2G;
 static uint8_t gyro_range = GYRO_RANGE_250DPS;
 
 // 灵敏度缩放因子
-static float accel_scale; // LSB/g
-static float gyro_scale;  // LSB/(°/s)
+static float accel_scale=16384.0f; // LSB/g
+static float gyro_scale=131.0f;  // LSB/(°/s)
 
 // 陀螺仪零偏（校准用）
 static float gyro_bias[3] = {0, 0, 0};

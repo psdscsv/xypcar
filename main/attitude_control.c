@@ -201,6 +201,15 @@ void attitude_stabilize_with_speed(float target_linear_speed,   /* m/s */
     attitude_update();
     float offset_roll  = roll_angle  - roll_offset;
     float offset_pitch = pitch_angle - pitch_offset;
+    if (!isfinite(offset_roll) || !isfinite(offset_pitch)) {
+        offset_roll = 0.0f;
+        offset_pitch = 0.0f;
+        roll_offset = 0.0f;
+        pitch_offset = 0.0f;
+        ESP_LOGE(TAG, "Attitude NaN detected! Resetting offsets.");
+    led_blink(&board_led_handle, 255, 0, 255, 200, 200, 5); // 红色闪烁表示错误
+    return;
+    }
 
     /* 2. 当前线速度：直接取左右轮 m/s 平均值，不再归一化 */
     float current_linear = (current_left_speed + current_right_speed) * 0.5f;
