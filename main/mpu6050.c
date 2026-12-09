@@ -224,7 +224,21 @@ static void mpu6050_config(void)
     ESP_LOGI(TAG, "MPU6050 configured: Accel=%.0f LSB/g, Gyro=%.1f LSB/(°/s)",
              accel_scale, gyro_scale);
 }
-
+/**
+ * @brief 传感器顺时针旋转 90° 的坐标修正
+ *        顺时针（俯视）= 绕 Z 轴 -90°
+ *        X' =  Y
+ *        Y' = -X
+ *        Z' =  Z
+ */
+static inline void fix_rotation_90cw(int16_t *x, int16_t *y, int16_t *z)
+{
+    int16_t xo = *x;
+    int16_t yo = *y;
+    *x =  yo;
+    *y = -xo;
+    // *z 不变
+}
 // 公共 API --------------------------------------------------------------
 
 void mpu6050_init(void)
@@ -277,22 +291,22 @@ void mpu6050_read_gyro(float *gx, float *gy, float *gz)
 void mpu6050_read_all(float *ax, float *ay, float *az,
                       float *gx, float *gy, float *gz)
 {
-    uint8_t buf[14]; // 加速度 6 字节 + 陀螺仪 6 字节 + 跳过温度 2 字节
-    // 从加速度寄存器开始连续读取 14 字节（含陀螺仪）
+    uint8_t buf[14];
     if (mpu6050_read_bytes(MPU6050_ACCEL_XOUT_H, buf, 14) != ESP_OK)
     {
         *ax = *ay = *az = *gx = *gy = *gz = 0;
         return;
     }
-    // 加速度
     int16_t raw_ax = (int16_t)((buf[0] << 8) | buf[1]);
     int16_t raw_ay = (int16_t)((buf[2] << 8) | buf[3]);
     int16_t raw_az = (int16_t)((buf[4] << 8) | buf[5]);
-    // 跳过温度 (buf[6], buf[7])
-    // 陀螺仪
     int16_t raw_gx = (int16_t)((buf[8] << 8) | buf[9]);
     int16_t raw_gy = (int16_t)((buf[10] << 8) | buf[11]);
     int16_t raw_gz = (int16_t)((buf[12] << 8) | buf[13]);
+
+    // ===== 顺时针 90° 旋转修正（X'=Y, Y'=-X, Z'=Z）=====
+    fix_rotation_90cw(&raw_ax, &raw_ay, &raw_az);
+    fix_rotation_90cw(&raw_gx, &raw_gy, &raw_gz);
 
     *ax = raw_ax / accel_scale;
     *ay = raw_ay / accel_scale;

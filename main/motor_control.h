@@ -19,5 +19,10 @@ void motor_init(void);
  * @param right_percent  -100.0 ~ 100.0
  */
 void motor_set_speed(float left_percent, float right_percent);
-
+/**
+ * @brief 读取 12V 主电源电压（47k+10k 分压到 GPIO3/ADC1_CH2）
+ *        需先调用 motor_init()
+ * @return 电源电压，单位 V；未初始化/读取失败返回 0
+ */
+float motor_read_supply_voltage(void);
 #endif // MOTOR_CONTROL_H

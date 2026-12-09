@@ -139,8 +139,12 @@ static void attitude_update(void) {
 
     // 俯仰角速度直接使用陀螺仪 Y 轴（零偏已在 MPU6050 校准中处理）
     pitch_rate = gy;
+if(now_ms % 1000 < 20) { // 每秒打印一次
+    ESP_LOGI(TAG, "Roll: %.2f, Pitch: %.2f, PitchRate: %.2f, YawRate: %.2f",
+             roll_angle, pitch_angle, pitch_rate, current_yaw_rate);
+    
 }
-
+}
 void calibrate_zero_offset(void) {
 // 零位校准相关
 #define ZERO_CALIB_STABLE_THRESHOLD 0.5f   // 角度变化小于0.5度认为稳定
@@ -173,7 +177,7 @@ void attitude_set_zero_offset(float roll_off, float pitch_off) {
         ESP_LOGE(TAG, "Zero offset set: roll or pitch is NaN!");
         led_blink(&board_led_handle, 255, 0, 255, 200, 200, 5);
     } else {
-        ESP_LOGI(TAG, "Zero offset set: roll=%.2f, pitch=%.2f", roll_offset, pitch_offset);
+        //ESP_LOGI(TAG, "Zero offset set: roll=%.2f, pitch=%.2f", roll_offset, pitch_offset);禁用
     }
 }
 
@@ -183,7 +187,7 @@ void attitude_init(void) {
     float ax, ay, az, gx, gy, gz;
     mpu6050_read_all(&ax, &ay, &az, &gx, &gy, &gz);
     accel_to_angles(ax, ay, az, &roll_angle, &pitch_angle);
-
+    
     last_time_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 

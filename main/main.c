@@ -17,7 +17,7 @@ void app_main(void) {
     motor_init();
     mpu6050_init();
     encoder_init();
-    board_led_init();
+    //board_led_init();
     vTaskDelay(pdMS_TO_TICKS(100));
 
     // 2. 姿态解算（含陀螺仪校准） 
@@ -38,8 +38,12 @@ void app_main(void) {
     ESP_LOGI(TAG, "System ready.");
 
     while (1) {
-        
+        float vbat = motor_read_supply_voltage();
+        ESP_LOGI("BAT", "12V = %.2f V", vbat);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+/*
         if(ble_control_is_connected())led_rainbow(&board_led_handle, 1000, 20);
         else led_blink(&board_led_handle, 0, 10, 0, 500, 500, 1); // 绿色闪烁表示未连接
+*/
     }
 }

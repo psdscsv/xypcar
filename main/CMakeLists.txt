@@ -20,4 +20,5 @@ idf_component_register(SRCS "led_manager.c"
                         esp_http_server
                         driver
                         led_strip
+                        esp_adc
                         )

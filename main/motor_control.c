@@ -1,29 +1,118 @@
-// motor_control.c
 #include "motor_control.h"
 #include "driver/ledc.h"
 #include "driver/gpio.h"
+#include "esp_adc/adc_oneshot.h"      
+#include "esp_adc/adc_cali.h"         
+#include "esp_adc/adc_cali_scheme.h"    
 #include "esp_log.h"
 #include <math.h>
 
 static const char *TAG = "MOTOR";
 
-// ========== 引脚定义 ==========
+// ========== 电机引脚 ==========
 #define M1_IN1_GPIO 4
 #define M1_IN2_GPIO 5
 #define M2_IN3_GPIO 6
 #define M2_IN4_GPIO 7
-#define DRV8833_NSLEEP 3
+// 原 DRV8833 NSLEEP(GPIO3) 已取消，改作电压检测 ADC 输入
 
-// ========== LEDC 配置 ==========
+// ========== 12V 电压检测 ==========
+// 12V --[47k]--+--[10k]-- GND
+//              |
+//            GPIO3 (ESP32-S3: ADC1_CH2)
+#define VBAT_ADC_UNIT        ADC_UNIT_1
+#define VBAT_ADC_CHANNEL     ADC_CHANNEL_2       // GPIO3
+#define VBAT_ADC_ATTEN       ADC_ATTEN_DB_12
+#define VBAT_ADC_BITWIDTH    ADC_BITWIDTH_12
+#define VBAT_R_TOP_K         47.0f
+#define VBAT_R_BOT_K         10.0f
+#define VBAT_DIV_RATIO       ((VBAT_R_TOP_K + VBAT_R_BOT_K) / VBAT_R_BOT_K)  // 5.7
+#define VBAT_AVG_SAMPLES     8
+
+// ========== LEDC 配置（原样保留）==========
 #define LEDC_TIMER LEDC_TIMER_0
-#define LEDC_MODE LEDC_LOW_SPEED_MODE
-#define LEDC_FREQ_HZ 20000               // 20kHz，超出人耳可听范围，减小电机啸叫
-#define LEDC_DUTY_RES LEDC_TIMER_8_BIT   // 0-255（20kHz 下 80MHz APB 最高可支持 11 位，8 位余量充足）
-
+#define LEDC_MODE  LEDC_LOW_SPEED_MODE
+#define LEDC_FREQ_HZ     20000
+#define LEDC_DUTY_RES    LEDC_TIMER_8_BIT
 #define CH_M1_FWD LEDC_CHANNEL_0
 #define CH_M1_REV LEDC_CHANNEL_1
 #define CH_M2_FWD LEDC_CHANNEL_2
 #define CH_M2_REV LEDC_CHANNEL_3
+
+// ADC 句柄
+static adc_oneshot_unit_handle_t s_adc_handle  = NULL;
+static adc_cali_handle_t         s_cali_handle = NULL;
+static bool                      s_cali_ready  = false;
+
+static void battery_adc_init(void)
+{
+    adc_oneshot_unit_init_cfg_t unit_cfg = {
+        .unit_id  = VBAT_ADC_UNIT,
+        .clk_src  = ADC_RTC_CLK_SRC_DEFAULT,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &s_adc_handle));
+
+    adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten    = VBAT_ADC_ATTEN,
+        .bitwidth = VBAT_ADC_BITWIDTH,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc_handle, VBAT_ADC_CHANNEL, &chan_cfg));
+
+    // 校准（ESP32-S3 支持 curve fitting）
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    adc_cali_curve_fitting_config_t cali_cfg = {
+        .unit_id  = VBAT_ADC_UNIT,
+        .chan     = VBAT_ADC_CHANNEL,
+        .atten    = VBAT_ADC_ATTEN,
+        .bitwidth = VBAT_ADC_BITWIDTH,
+    };
+    if (adc_cali_create_scheme_curve_fitting(&cali_cfg, &s_cali_handle) == ESP_OK) {
+        s_cali_ready = true;
+        ESP_LOGI(TAG, "Battery ADC calibrated (curve fitting)");
+    }
+#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    adc_cali_line_fitting_config_t cali_cfg = {
+        .unit_id  = VBAT_ADC_UNIT,
+        .atten    = VBAT_ADC_ATTEN,
+        .bitwidth = VBAT_ADC_BITWIDTH,
+    };
+    if (adc_cali_create_scheme_line_fitting(&cali_cfg, &s_cali_handle) == ESP_OK) {
+        s_cali_ready = true;
+        ESP_LOGI(TAG, "Battery ADC calibrated (line fitting)");
+    }
+#endif
+    if (!s_cali_ready) {
+        ESP_LOGW(TAG, "ADC calibration unavailable, fallback to 3.3V/4095 approx");
+    }
+    ESP_LOGI(TAG, "Battery ADC ready: ADC1 ch2 (GPIO3), ratio=%.2f", VBAT_DIV_RATIO);
+}
+
+float motor_read_supply_voltage(void)
+{
+    if (s_adc_handle == NULL) return 0.0f;
+
+    int sum_mv = 0;
+    int valid  = 0;
+    for (int i = 0; i < VBAT_AVG_SAMPLES; i++) {
+        int raw = 0;
+        if (adc_oneshot_read(s_adc_handle, VBAT_ADC_CHANNEL, &raw) != ESP_OK) {
+            continue;
+        }
+        int mv = 0;
+        if (s_cali_ready && adc_cali_raw_to_voltage(s_cali_handle, raw, &mv) == ESP_OK) {
+            sum_mv += mv;
+            valid++;
+        } else if (!s_cali_ready) {
+            sum_mv += (int)((float)raw * 3300.0f / 4095.0f + 0.5f);
+            valid++;
+        }
+    }
+    if (valid == 0) return 0.0f;
+
+    float v_adc = ((float)sum_mv / (float)valid) / 1000.0f;  // mV → V
+    return v_adc * VBAT_DIV_RATIO;
+}
 
 static float apply_deadzone_compensation(float percent)
 {
@@ -55,18 +144,7 @@ static int percent_to_duty(float percent)
 
 void motor_init(void)
 {
-    // 1. 配置并使能 DRV8833（NSLEEP = 高电平）
-    gpio_config_t en_conf = {
-        .pin_bit_mask = (1ULL << DRV8833_NSLEEP),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE};
-    gpio_config(&en_conf);
-    gpio_set_level(DRV8833_NSLEEP, 1); // 使能芯片
-    ESP_LOGI(TAG, "DRV8833 enabled (NSLEEP=GPIO%d)", DRV8833_NSLEEP);
 
-    // 2. 强制电机控制引脚为低电平（防止上电误动作）
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << M1_IN1_GPIO) | (1ULL << M1_IN2_GPIO) |
                         (1ULL << M2_IN3_GPIO) | (1ULL << M2_IN4_GPIO),
@@ -80,7 +158,6 @@ void motor_init(void)
     gpio_set_level(M2_IN3_GPIO, 0);
     gpio_set_level(M2_IN4_GPIO, 0);
 
-    // 3. 配置 LEDC 定时器
     ledc_timer_config_t timer_conf = {
         .speed_mode = LEDC_MODE,
         .timer_num = LEDC_TIMER,
@@ -89,7 +166,6 @@ void motor_init(void)
         .clk_cfg = LEDC_AUTO_CLK};
     ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
 
-    // 4. 配置四个 PWM 通道
     ledc_channel_config_t ch_conf = {
         .speed_mode = LEDC_MODE,
         .timer_sel = LEDC_TIMER,
@@ -113,7 +189,8 @@ void motor_init(void)
     ch_conf.channel = CH_M2_REV;
     ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
 
-    // 5. 确保停止
+battery_adc_init();
+
     motor_set_speed(0, 0);
     ESP_LOGI(TAG, "Motor driver initialized");
 }
