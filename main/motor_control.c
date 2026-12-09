@@ -14,7 +14,8 @@ static const char *TAG = "MOTOR";
 #define M1_IN2_GPIO 5
 #define M2_IN3_GPIO 6
 #define M2_IN4_GPIO 7
-// 原 DRV8833 NSLEEP(GPIO3) 已取消，改作电压检测 ADC 输入
+
+#define MAX_MOTOR_OUTPUT_PERCENT  70.0f   /* 最终 PWM 最大百分比 */
 
 // ========== 12V 电压检测 ==========
 // 12V --[47k]--+--[10k]-- GND
@@ -121,12 +122,20 @@ static float apply_deadzone_compensation(float percent)
     float sign = (percent > 0.0f) ? 1.0f : -1.0f;
     float mag  = fabsf(percent);
 
-    /* 极小命令直接归零，否则会从 0 突然跳到 deadzone */
     if (mag < MOTOR_MIN_COMMAND) return 0.0f;
 
-    float comp = MOTOR_DEADZONE_PERCENT
-               + mag * (100.0f - MOTOR_DEADZONE_PERCENT) / 100.0f;
+    /* ★ 新增：小命令区直接线性输出，不补偿死区。
+     *   平衡点附近需要 1~5% 的微调力，补偿到 30% 会 Bang-Bang。
+     *   小命令下电机可能不转（物理死区），但不会猛冲，车体缓慢漂移而非震荡。 */
+    const float COMP_START = 10.0f;   // 控制输出 >10% 才开始补偿
+    if (mag < COMP_START) {
+        return sign * mag;            // 直接输出，不补偿
+    }
 
+    /* 大命令区线性映射到 [DEADZONE, 100] */
+    float comp = MOTOR_DEADZONE_PERCENT
+               + (mag - COMP_START) * (100.0f - MOTOR_DEADZONE_PERCENT)
+                                    / (100.0f - COMP_START);
     if (comp > 100.0f) comp = 100.0f;
     return sign * comp;
 }
@@ -200,6 +209,13 @@ void motor_set_speed(float left_percent, float right_percent)
     /* 死区补偿：先补偿，再做限幅和 PWM 输出 */
     left_percent  = apply_deadzone_compensation(left_percent);
     right_percent = apply_deadzone_compensation(right_percent);
+
+    /* 电机最大输出限制（死区补偿后再限，防止补偿放大后超限） */
+    if (left_percent >  MAX_MOTOR_OUTPUT_PERCENT) left_percent  =  MAX_MOTOR_OUTPUT_PERCENT;
+    if (left_percent < -MAX_MOTOR_OUTPUT_PERCENT) left_percent  = -MAX_MOTOR_OUTPUT_PERCENT;
+    if (right_percent >  MAX_MOTOR_OUTPUT_PERCENT) right_percent =  MAX_MOTOR_OUTPUT_PERCENT;
+    if (right_percent < -MAX_MOTOR_OUTPUT_PERCENT) right_percent = -MAX_MOTOR_OUTPUT_PERCENT;
+
     // 限制范围
     if (left_percent > 100.0f)
         left_percent = 100.0f;

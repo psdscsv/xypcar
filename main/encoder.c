@@ -4,9 +4,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "ble_control.h"
 #include <string.h>
-#include <stdio.h>
 
 static const char *TAG = "Encoder";
 
@@ -167,17 +165,4 @@ void encoder_get_speed(float *left_speed_ms, float *right_speed_ms)
 
     ESP_LOGD(TAG, "left_speed_ms=%f, right_speed_ms=%f",
              *left_speed_ms, *right_speed_ms);
-
-    /* ===== 上报累计距离（50Hz/2 = 25Hz）=====
-     * 报文格式: "D:<left_m>,<right_m>"
-     * 保留 4 位小数（0.1mm 精度），供手机端航位推算。
-     */
-    static int counter = 0;
-    if (++counter % 2 == 0) {
-        float ldist, rdist;
-        encoder_get_distance(&ldist, &rdist);
-        char dist_data[48];
-        snprintf(dist_data, sizeof(dist_data), "D:%.4f,%.4f", ldist, rdist);
-        ble_control_send_data((uint8_t*)dist_data, strlen(dist_data));
-    }
 }
