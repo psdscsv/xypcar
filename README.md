@@ -289,6 +289,29 @@ idf.py build
 
 ---
 
+## 八、ESP-NOW 摇杆遥控（ESP32-C3 遥控器）
+
+小车端已加入 ESP-NOW 接收模块（`main/espnow_remote.c` + `components/espnow_common`），可用 ESP32-C3 SuperMini 摇杆遥控器直接控制（与 BLE 共存，不需要手机）。
+
+1. 遥控器工程在同级目录：`..\xypcar_remote`（接线、协议、参数说明见其 `README.md`）。
+2. 烧录小车固件后，串口会打印本机 STA MAC，例如：
+   ```
+   ESPNOW_REMOTE: Local STA MAC: AA:BB:CC:DD:EE:FF
+   ```
+   把该 MAC 填到遥控器 `main/main.c` 的 `TARGET_MAC`（不填则保持广播，也能用）。
+3. 遥控器默认 50Hz 发送 `throttle/steer(-100~100) + stop`，小车换算为 `target_speed` / `target_turn` 交给原有闭环控制：
+   - `target_speed = throttle / 100 * 1.0 m/s`
+   - `target_turn = -(steer / 100) * 100 °/s`
+   （与 BLE 协议符号约定一致；可在 `espnow_remote.c` 顶部修改 `REMOTE_MAX_SPEED_MS` / `REMOTE_MAX_TURN_DPS`）
+4. **掉线保护**：连续 300ms 收不到遥控包，若当前控制来源仍是 ESP-NOW，自动 `stop=1` 停车；若期间 BLE/Web 接管了控制则不会误停。
+5. 注意：ESP-NOW 固定使用 WiFi 信道 1。若启用 `wifi_init()` 的 Web 控制（目前注释掉），需要保持信道一致或不要同时使用。
+6. **空闲时轮子抖动**：只要链路连着，小车就持续处于自平衡闭环（`stop=0`）；链路断开才会 `stop=1` 断电机，所以看起来"断连就不颤"。
+   20ms 采样窗口下编码器 1 个脉冲≈0.114 m/s，原始速度直接进速度环（kp=25）会把量化噪声放大成 pitch 目标抖动。
+   已在 `attitude_control.c` 加入速度反馈低通 + 死区，并在停车时重置滤波状态、重启时同步编码器基准。
+   如仍抖动，可调 `attitude_control.c` 顶部的 `SPEED_FEEDBACK_LPF_ALPHA`（0.2 → 0.1，更平滑）和 `CURRENT_SPEED_DEADBAND`（0.03 → 0.05，更大死区），或微调 `PITCH_P_DEFAULT` / `PITCH_D_DEFAULT`。
+
+---
+
 ## 附录：重要参数速查
 
 | 项目 | 值 |

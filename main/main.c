@@ -9,6 +9,7 @@
 #include "wifi_manager.h"
 #include "web_control.h"
 #include "ble_control.h"
+#include "espnow_remote.h"
 #include "led_manager.h"
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +40,9 @@ void app_main(void) {
     // wifi_init();
     // web_control_init();
 
+    // 4.5 ESP-NOW 遥控接收（ESP32-C3 摇杆遥控器）
+    espnow_remote_init();
+
     // 5. BLE
     ble_control_init();
 
@@ -54,12 +58,9 @@ void app_main(void) {
 
             // 只有"已连接且已订阅"才发，避免未连接时日志刷屏 + 无谓开销
             if (ble_control_is_connected()) {
-                float ldist, rdist;
-                encoder_get_distance(&ldist, &rdist);
-
                 char dist_data[48];
                 int n = snprintf(dist_data, sizeof(dist_data),
-                                 "L:%.4f,R:%.4f,%.2fV", ldist, rdist, motor_read_supply_voltage());
+                                 "V%.1f,T%.1f,%.1fV", speed, turn_rate, motor_read_supply_voltage());
                 if (n > 0 && n < (int)sizeof(dist_data)) {
                     ble_control_send_data((uint8_t *)dist_data, (size_t)n);
                 }

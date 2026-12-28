@@ -15,7 +15,7 @@ static const char *TAG = "MOTOR";
 #define M2_IN3_GPIO 6
 #define M2_IN4_GPIO 7
 
-#define MAX_MOTOR_OUTPUT_PERCENT  70.0f   /* 最终 PWM 最大百分比 */
+#define MAX_MOTOR_OUTPUT_PERCENT  90.0f   /* 最终 PWM 最大百分比（原 70，提到 90 释放加速能力） */
 
 // ========== 12V 电压检测 ==========
 // 12V --[47k]--+--[10k]-- GND
@@ -75,6 +75,7 @@ static void battery_adc_init(void)
 #elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
     adc_cali_line_fitting_config_t cali_cfg = {
         .unit_id  = VBAT_ADC_UNIT,
+        .chan     = VBAT_ADC_CHANNEL,
         .atten    = VBAT_ADC_ATTEN,
         .bitwidth = VBAT_ADC_BITWIDTH,
     };
@@ -115,30 +116,44 @@ float motor_read_supply_voltage(void)
     return v_adc * VBAT_DIV_RATIO;
 }
 
+/**
+ * @brief 死区补偿
+ *  - 0.5% 以下视为 0，避免悬空噪声
+ *  - 0.5% ~ 10% 线性映射到 31% ~ 35%（刚好越过物理死区），
+ *    保证小控制量也能让轮子转起来，消除"低速指令车不动"的陷阱
+ *  - 10% ~ 100% 线性映射到 35% ~ 100%
+ *
+ *  说明：原实现在 <10% 时不做补偿直接输出，而电机物理死区约 30%，
+ *  导致 0.3 m/s 以下的目标速度根本无法起步，必须把指令加到很大才有反应。
+ */
 static float apply_deadzone_compensation(float percent)
 {
-    if (percent == 0.0f) return 0.0f;
+    if (fabsf(percent) < MOTOR_MIN_COMMAND) return 0.0f;
 
     float sign = (percent > 0.0f) ? 1.0f : -1.0f;
     float mag  = fabsf(percent);
 
-    if (mag < MOTOR_MIN_COMMAND) return 0.0f;
+    const float COMP_START = 10.0f;
+    const float MIN_EFF    = MOTOR_DEADZONE_PERCENT + 1.0f;   // 31%，保证能转
+    const float SMALL_END  = 35.0f;                           // 10% 命令 → 35%
 
-    /* ★ 新增：小命令区直接线性输出，不补偿死区。
-     *   平衡点附近需要 1~5% 的微调力，补偿到 30% 会 Bang-Bang。
-     *   小命令下电机可能不转（物理死区），但不会猛冲，车体缓慢漂移而非震荡。 */
-    const float COMP_START = 10.0f;   // 控制输出 >10% 才开始补偿
+    float comp;
     if (mag < COMP_START) {
-        return sign * mag;            // 直接输出，不补偿
+        /* 小命令区：线性映射到 [MIN_EFF, SMALL_END]，不落进死区 */
+        float t = (mag - MOTOR_MIN_COMMAND) / (COMP_START - MOTOR_MIN_COMMAND);
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        comp = MIN_EFF + t * (SMALL_END - MIN_EFF);
+    } else {
+        /* 大命令区：线性映射到 [SMALL_END, 100] */
+        comp = SMALL_END + (mag - COMP_START) * (100.0f - SMALL_END)
+                                        / (100.0f - COMP_START);
     }
 
-    /* 大命令区线性映射到 [DEADZONE, 100] */
-    float comp = MOTOR_DEADZONE_PERCENT
-               + (mag - COMP_START) * (100.0f - MOTOR_DEADZONE_PERCENT)
-                                    / (100.0f - COMP_START);
     if (comp > 100.0f) comp = 100.0f;
     return sign * comp;
 }
+
 /**
  * @brief 内部函数：将百分比转换为占空比值（0-255）
  */
@@ -198,7 +213,7 @@ void motor_init(void)
     ch_conf.channel = CH_M2_REV;
     ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
 
-battery_adc_init();
+    battery_adc_init();
 
     motor_set_speed(0, 0);
     ESP_LOGI(TAG, "Motor driver initialized");
@@ -225,7 +240,7 @@ void motor_set_speed(float left_percent, float right_percent)
         right_percent = 100.0f;
     if (right_percent < -100.0f)
         right_percent = -100.0f;
-        
+
     right_percent=-right_percent; // 右电机方向反向
     int left_duty = percent_to_duty(fabsf(left_percent));
     int right_duty = percent_to_duty(fabsf(right_percent));

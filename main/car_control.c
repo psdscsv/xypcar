@@ -17,13 +17,14 @@ static const char *TAG = "CarCtrl";
  * 控制周期与速度规划宏（顶部统一调参）
  * ================================================================ */
 #define CONTROL_PERIOD_MS       20       /* 控制周期：50Hz */
-#define MAX_ACCEL_MS2           10.0f     /* 正常加速度限制 (m/s²)，越大响应越快、越易翻 */
-#define BRAKE_ACCEL_MS2         25.0f     /* 换向刹车减速度 (m/s²)，应 > MAX_ACCEL_MS2 */
+#define MAX_ACCEL_MS2           12.0f    /* 正常加速度限制 (m/s²)，原 10，配合更高速度环增益 */
+#define BRAKE_ACCEL_MS2         25.0f    /* 换向刹车减速度 (m/s²)，应 > MAX_ACCEL_MS2 */
 #define REVERSE_MIN_SPEED_MS    0.3f     /* 车速低于此值才允许换向加速 */
 #define MAX_PITCH_CMD_DEG       30.0f    /* 期望俯仰角限幅（°），平衡车 15~20° 足够 */
 
 /* ================================================================ */
-
+float speed = 0.0f;          /* m/s */
+float turn_rate = 0.0f;     /* °/s */
 
 static car_control_params_t s_params = {
     .stop           = 1,
@@ -67,7 +68,8 @@ static void control_task(void *pvParameters) {
 
         /* 获取当前轮速（m/s） */
         encoder_get_speed(&left_spd, &right_spd);
-
+speed = (left_spd + right_spd) / 2.0f;
+turn_rate = (right_spd - left_spd) / (2.0f * WHEEL_RADIUS) * (180.0f / M_PI);  /* °/s */
         /* ============================================================
          * ★ 速度规划：换向刹车 + 正常斜率限制
          * ============================================================ */
