@@ -17,14 +17,23 @@ static const char *TAG = "AttCtrl";
 #define PITCH_D_DEFAULT 0.1f
 
 // 线速度外环 PI 默认参数
-#define SPEED_KP_DEFAULT 14.0f
-#define SPEED_KI_DEFAULT 6.0f
+#define SPEED_KP_DEFAULT 25.0f   /* 原 14，提速响应 */
+#define SPEED_KI_DEFAULT 12.0f   /* 原 6，消除稳态误差 */
 
 // 偏航角速度外环 P 默认参数
 #define YAW_RATE_KP_DEFAULT 0.25f
 
 /* 速度积分清零阈值（m/s）：目标速度小于 2% 满量程时清积分 */
 #define SPEED_ZERO_THRESHOLD 0.02f
+
+/* 速度反馈滤波（抑制空闲平衡时的轮子高频颤动）
+ * 20ms 采样窗口下，编码器 1 个脉冲对应约 0.114 m/s，
+ * 直接送入速度环（kp=25）会把量化噪声放大成大幅 pitch 目标抖动。
+ * 一阶低通 + 死区把单脉冲噪声挡在速度环之外。
+ * 若车仍颤可把 ALPHA 调小（如 0.1）或 DEADBAND 调大（如 0.05）；
+ * 若觉得低速响应变慢可把 ALPHA 调大（如 0.35）或 DEADBAND 调小。 */
+#define SPEED_FEEDBACK_LPF_ALPHA   0.2f
+#define CURRENT_SPEED_DEADBAND     0.03f
 
 /* 时间保护最大间隔 */
 #define MAX_DT 0.05f
@@ -58,6 +67,9 @@ static uint32_t last_time_ms = 0;
 
 static float roll_offset  = 0.0f;
 static float pitch_offset = 0.0f;
+
+/* 速度反馈一阶低通的状态（每拍更新），stop 时由 attitude_clean_pid() 清零 */
+static float current_linear_filt = 0.0f;
 
 typedef struct {
     float kp;
@@ -216,9 +228,11 @@ void attitude_stabilize_with_speed(float target_linear_speed,   /* m/s */
         return;
     }
 
-    /* 2. 当前线速度：左右轮 m/s 平均值，小速度视为 0 抑制噪声 */
+    /* 2. 当前线速度：左右轮 m/s 平均值；先低通，再对微小速度做死区，
+     *    避免 20ms 窗口的编码器量化噪声被速度环放大成轮子高频颤动 */
     float current_linear = (current_left_speed + current_right_speed) * 0.5f;
-    if (fabsf(current_linear) < 0.02f) current_linear = 0.0f;
+    current_linear_filt += SPEED_FEEDBACK_LPF_ALPHA * (current_linear - current_linear_filt);
+    current_linear = (fabsf(current_linear_filt) < CURRENT_SPEED_DEADBAND) ? 0.0f : current_linear_filt;
 
     /* 3. 时间步长 */
     static uint32_t last_control_ms = 0;
@@ -362,6 +376,7 @@ void attitude_set_max_pitch(float max_pitch_deg) {
 }
 
 void attitude_clean_pid(void) {
+    current_linear_filt = 0.0f;
     pid_pitch.integral = 0.0f;
     pid_pitch.prev_error = 0.0f;
     pid_pitch.prev_setpoint = 0.0f;

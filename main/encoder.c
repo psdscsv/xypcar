@@ -145,6 +145,12 @@ void encoder_get_speed(float *left_speed_ms, float *right_speed_ms)
         *left_speed_ms = 0;
         *right_speed_ms = 0;
         s_last_time_ms = now_ms;
+        /* 停车（stop=1）期间不会调用本函数，脉冲计数会累计；
+         * 重新启动时先同步脉冲基准，避免把停车期间的位移算成一次速度尖峰 */
+        int left_pulse, right_pulse;
+        encoder_get_pulse(&left_pulse, &right_pulse);
+        s_last_left_pulse = left_pulse;
+        s_last_right_pulse = right_pulse;
         return;
     }
 
