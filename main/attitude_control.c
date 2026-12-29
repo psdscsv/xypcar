@@ -17,23 +17,15 @@ static const char *TAG = "AttCtrl";
 #define PITCH_D_DEFAULT 0.1f
 
 // 线速度外环 PI 默认参数
-#define SPEED_KP_DEFAULT 25.0f   /* 原 14，提速响应 */
-#define SPEED_KI_DEFAULT 12.0f   /* 原 6，消除稳态误差 */
+#define SPEED_KP_DEFAULT 14.0f
+#define SPEED_KI_DEFAULT 6.0f
 
 // 偏航角速度外环 P 默认参数
 #define YAW_RATE_KP_DEFAULT 0.25f
 
+
 /* 速度积分清零阈值（m/s）：目标速度小于 2% 满量程时清积分 */
 #define SPEED_ZERO_THRESHOLD 0.02f
-
-/* 速度反馈滤波（抑制空闲平衡时的轮子高频颤动）
- * 20ms 采样窗口下，编码器 1 个脉冲对应约 0.114 m/s，
- * 直接送入速度环（kp=25）会把量化噪声放大成大幅 pitch 目标抖动。
- * 一阶低通 + 死区把单脉冲噪声挡在速度环之外。
- * 若车仍颤可把 ALPHA 调小（如 0.1）或 DEADBAND 调大（如 0.05）；
- * 若觉得低速响应变慢可把 ALPHA 调大（如 0.35）或 DEADBAND 调小。 */
-#define SPEED_FEEDBACK_LPF_ALPHA   0.2f
-#define CURRENT_SPEED_DEADBAND     0.03f
 
 /* 时间保护最大间隔 */
 #define MAX_DT 0.05f
@@ -41,35 +33,44 @@ static const char *TAG = "AttCtrl";
 #define MAX_INTEGRAL 100.0f
 
 /* ================================================================
- * ★ 安全限幅宏（顶部统一调参）
+ * 新电机驱动增益补偿
+ * 新 PCB 每路电机单独一片驱动，扭矩/电流输出能力比旧的双路驱动更强，
+ * 相当于被控对象增益变大。原 PID 增益在大倾角（如 30°）回正时会
+ * 过冲、震荡，最后失稳。这里统一把最终控制输出乘以系数，
+ * 等效于同时缩小速度环/姿态环/转向环的增益，让闭环增益回到旧驱动水平。
+ * 0.5 = 50%；仍震荡可依次试 0.35 / 0.25；回正太慢/发软可试 0.6~0.8。
  * ================================================================ */
-#define MAX_PITCH_SP_RATE   120.0f   /* 期望俯仰角变化率上限 (°/s)，50Hz 下每拍最多 2.4° */
-#define MAX_PITCH_OUT       60.0f    /* 姿态内环输出限幅 (%)，原 100 → 60，防止满力翻滚 */
-#define MAX_DIFF_OUT        40.0f    /* 转向差速限幅 (%)，原 100 → 40，防止原地打转 */
-#define DEFAULT_MAX_PITCH   18.0f    /* 俯仰角限幅默认值(°)，后面会被attitude_set_max_pitch修改，修改car_control.c顶部的即可 */
+#define CONTROL_OUTPUT_SCALE  0.5f
 
 /* ================================================================
- * ★ 翻滚保护：角速度大 + 输出高 → 立即停机
+ * 大倾角保护：本车重心在下（不倒翁），倾角超过 FALL_TILT_DEG 时停掉轮子输出，
+ * 让重力把车身摆回，避免大倾角时轮子乱转或主动回正与重力打架。
+ * 回到 RECOVER_TILT_DEG 内并稳定 RECOVER_STABLE_TICKS 拍后自动恢复控制。
  * ================================================================ */
-#define FLIP_GYRO_THRESHOLD_DPS    250.0f   /* 角速度幅值阈值 (°/s) */
-#define FLIP_OUTPUT_THRESHOLD_PCT  30.0f    /* 输出幅值阈值 (%)，两者同时满足才触发 */
-#define FLIP_LATCH_MS              500      /* 触发后强制停机 500ms */
+#define FALL_TILT_DEG            60.0f
+#define RECOVER_TILT_DEG         15.0f
+#define RECOVER_STABLE_TICKS     25      /* 25 × 20ms ≈ 0.5s */
+
+/* 期望俯仰角变化率上限 (°/s)：指令快速正负切换时，避免目标倾角瞬间反转 */
+#define MAX_PITCH_SP_RATE        120.0f
 
 // 最大期望俯仰角（度）
-static float max_pitch_cmd = DEFAULT_MAX_PITCH;
+static float max_pitch_cmd = 45.0f;
 
-static float roll_angle  = 0.0f;
+static float roll_angle = 0.0f;
 static float pitch_angle = 0.0f;
-static float pitch_rate  = 0.0f;   // 俯仰角速度 (°/s)
+static float pitch_rate = 0.0f;   // 俯仰角速度 (°/s)
 static float current_yaw_rate = 0.0f;
 
 static uint32_t last_time_ms = 0;
 
-static float roll_offset  = 0.0f;
+static float roll_offset = 0.0f;
 static float pitch_offset = 0.0f;
 
-/* 速度反馈一阶低通的状态（每拍更新），stop 时由 attitude_clean_pid() 清零 */
-static float current_linear_filt = 0.0f;
+/* 跌倒保护状态 / 俯仰目标斜率限制状态 */
+static bool  s_fall_stopped = false;
+static int   s_upright_ticks = 0;
+static float s_pitch_sp_last = 0.0f;
 
 typedef struct {
     float kp;
@@ -95,26 +96,31 @@ static void pid_init(PID_t *pid, float kp, float ki, float kd) {
 
 /**
  * @brief PID 更新
+ *
+ * 关键改动：
  *  - 目标为 0 时自动清积分
  *  - 目标符号与上次相反（正负切换）时自动清积分
  *  - 清积分时同步重置 prev_error，避免 D 项冲击
+ *  - force_reset 供外部显式强制清积分
  */
 static float pid_update(PID_t *pid, float setpoint, float measurement, float dt, bool force_reset) {
     float error = setpoint - measurement;
 
+    // 判断是否需要清积分
     bool reset = force_reset ||
                  fabsf(setpoint) < 1e-3f ||
                  (pid->prev_setpoint * setpoint < 0.0f);
 
     if (reset) {
         pid->integral = 0.0f;
-        pid->prev_error = error;
+        pid->prev_error = error;         // 防止换向瞬间 D 项冲击
         pid->prev_setpoint = setpoint;
-        return pid->kp * error;
+        return pid->kp * error;          // 本次只输出比例项
     }
 
     pid->integral += error * dt;
 
+    // 积分限幅（保守值，防止饱和）
     if (pid->integral > MAX_INTEGRAL) pid->integral = MAX_INTEGRAL;
     if (pid->integral < -MAX_INTEGRAL) pid->integral = -MAX_INTEGRAL;
 
@@ -127,7 +133,7 @@ static float pid_update(PID_t *pid, float setpoint, float measurement, float dt,
 
 // 从加速度计计算俯仰和滚转（用于互补滤波）
 static void accel_to_angles(float ax, float ay, float az, float *roll_acc, float *pitch_acc) {
-    *roll_acc  = atan2f(ay, az) * 180.0f / M_PI;
+    *roll_acc = atan2f(ay, az) * 180.0f / M_PI;
     *pitch_acc = atan2f(-ax, sqrtf(ay * ay + az * az)) * 180.0f / M_PI;
 }
 
@@ -144,24 +150,34 @@ static void attitude_update(void) {
     float ax, ay, az, gx, gy, gz;
     mpu6050_read_all(&ax, &ay, &az, &gx, &gy, &gz);
 
+    // 保存偏航角速度（已校准）
     current_yaw_rate = gz;
 
+    // 加速度计角度
     float roll_acc, pitch_acc;
     accel_to_angles(ax, ay, az, &roll_acc, &pitch_acc);
 
-    float gyro_roll_new  = roll_angle  + gx * dt;
+    // 陀螺仪积分
+    float gyro_roll_new  = roll_angle + gx * dt;
     float gyro_pitch_new = pitch_angle + gy * dt;
 
+    // 互补滤波
     roll_angle  = FILTER_ALPHA * gyro_roll_new  + (1.0f - FILTER_ALPHA) * roll_acc;
     pitch_angle = FILTER_ALPHA * gyro_pitch_new + (1.0f - FILTER_ALPHA) * pitch_acc;
 
+    // 俯仰角速度直接使用陀螺仪 Y 轴（零偏已在 MPU6050 校准中处理）
     pitch_rate = gy;
+if(now_ms % 1000 < 20) { // 每秒打印一次
+    ESP_LOGI(TAG, "Roll: %.2f, Pitch: %.2f, PitchRate: %.2f, YawRate: %.2f",
+             roll_angle, pitch_angle, pitch_rate, current_yaw_rate);
+    
 }
-
+}
 void calibrate_zero_offset(void) {
-#define ZERO_CALIB_STABLE_THRESHOLD 0.5f
-#define ZERO_CALIB_SAMPLE_COUNT   50
-#define ZERO_CALIB_SAMPLE_INTERVAL_MS 20
+// 零位校准相关
+#define ZERO_CALIB_STABLE_THRESHOLD 0.5f   // 角度变化小于0.5度认为稳定
+#define ZERO_CALIB_SAMPLE_COUNT   50       // 需要连续稳定多少次
+#define ZERO_CALIB_SAMPLE_INTERVAL_MS 20   // 每次采样间隔(ms)
 
     static float last_roll = 0.0f, last_pitch = 0.0f;
     static int stable_count = 0;
@@ -170,12 +186,13 @@ void calibrate_zero_offset(void) {
         fabsf(last_pitch - pitch_angle) > ZERO_CALIB_STABLE_THRESHOLD) {
         last_roll = roll_angle;
         last_pitch = pitch_angle;
-        stable_count = 0;
+        stable_count = 0; // 不稳定，重置计数
     } else {
         stable_count++;
         if (stable_count >= ZERO_CALIB_SAMPLE_COUNT) {
+            // 稳定足够次数，进行校准
             attitude_set_zero_offset(roll_angle, pitch_angle);
-            stable_count = 0;
+            stable_count = 0; // 重置计数，等待下次校准
         }
     }
 }
@@ -183,11 +200,12 @@ void calibrate_zero_offset(void) {
 void attitude_set_zero_offset(float roll_off, float pitch_off) {
     roll_offset = roll_off;
     pitch_offset = pitch_off;
+    // 检查 NaN
     if (isnan(roll_angle) || isnan(pitch_angle)) {
         ESP_LOGE(TAG, "Zero offset set: roll or pitch is NaN!");
         led_blink(&board_led_handle, 255, 0, 255, 200, 200, 5);
     } else {
-        ESP_LOGI(TAG, "Zero offset set: roll=%.2f, pitch=%.2f", roll_offset, pitch_offset);
+        //ESP_LOGI(TAG, "Zero offset set: roll=%.2f, pitch=%.2f", roll_offset, pitch_offset);禁用
     }
 }
 
@@ -197,10 +215,7 @@ void attitude_init(void) {
     float ax, ay, az, gx, gy, gz;
     mpu6050_read_all(&ax, &ay, &az, &gx, &gy, &gz);
     accel_to_angles(ax, ay, az, &roll_angle, &pitch_angle);
-
-    /* ★ 开机把当前姿态设为零点，避免 offset 未校准导致速度环持续输出 */
-    attitude_set_zero_offset(roll_angle, pitch_angle);
-
+    
     last_time_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
@@ -219,20 +234,44 @@ void attitude_stabilize_with_speed(float target_linear_speed,   /* m/s */
     float offset_roll  = roll_angle  - roll_offset;
     float offset_pitch = pitch_angle - pitch_offset;
     if (!isfinite(offset_roll) || !isfinite(offset_pitch)) {
-        offset_roll  = 0.0f;
+        offset_roll = 0.0f;
         offset_pitch = 0.0f;
-        roll_offset  = 0.0f;
+        roll_offset = 0.0f;
         pitch_offset = 0.0f;
         ESP_LOGE(TAG, "Attitude NaN detected! Resetting offsets.");
-        led_blink(&board_led_handle, 255, 0, 255, 200, 200, 5);
+    led_blink(&board_led_handle, 255, 0, 255, 200, 200, 5); // 红色闪烁表示错误
+    return;
+    }
+
+    /* 大倾角保护：停输出让重心在下的车身靠重力回摆，避免轮子狂转 */
+    float tilt_abs = fmaxf(fabsf(offset_pitch), fabsf(offset_roll));
+    if (s_fall_stopped) {
+        if (tilt_abs < RECOVER_TILT_DEG) {
+            if (++s_upright_ticks >= RECOVER_STABLE_TICKS) {
+                s_fall_stopped = false;
+                s_upright_ticks = 0;
+                ESP_LOGI(TAG, "Upright again, resume control");
+            }
+        } else {
+            s_upright_ticks = 0;
+        }
+        *left_out = 0.0f;
+        *right_out = 0.0f;
+        return;
+    }
+    if (tilt_abs > FALL_TILT_DEG) {
+        attitude_clean_pid();
+        s_fall_stopped = true;
+        s_upright_ticks = 0;
+        *left_out = 0.0f;
+        *right_out = 0.0f;
+        ESP_LOGW(TAG, "Tilt %.1f deg (pitch %.1f, roll %.1f): fall stop",
+                 tilt_abs, offset_pitch, offset_roll);
         return;
     }
 
-    /* 2. 当前线速度：左右轮 m/s 平均值；先低通，再对微小速度做死区，
-     *    避免 20ms 窗口的编码器量化噪声被速度环放大成轮子高频颤动 */
+    /* 2. 当前线速度：直接取左右轮 m/s 平均值，不再归一化 */
     float current_linear = (current_left_speed + current_right_speed) * 0.5f;
-    current_linear_filt += SPEED_FEEDBACK_LPF_ALPHA * (current_linear - current_linear_filt);
-    current_linear = (fabsf(current_linear_filt) < CURRENT_SPEED_DEADBAND) ? 0.0f : current_linear_filt;
 
     /* 3. 时间步长 */
     static uint32_t last_control_ms = 0;
@@ -241,7 +280,9 @@ void attitude_stabilize_with_speed(float target_linear_speed,   /* m/s */
     if (dt <= 0.0f || dt > MAX_DT) dt = 0.02f;
     last_control_ms = now_ms;
 
-    /* ========== 4. 速度外环（PI）→ 期望俯仰角 ========== */
+    /* ========== 4. 速度外环（PI）→ 期望俯仰角 ==========
+     * setpoint / measurement 单位都是 m/s，误差也是 m/s
+     * 输出是 kp·e + ki·∫e  → 单位：度 */
     bool reset_speed_integral = (fabsf(target_linear_speed) < SPEED_ZERO_THRESHOLD);
     float pitch_raw = pid_update(&pid_speed, target_linear_speed, current_linear,
                                  dt, reset_speed_integral);
@@ -260,94 +301,70 @@ void attitude_stabilize_with_speed(float target_linear_speed,   /* m/s */
         }
     }
 
-    /* ★ 5. 期望俯仰角变化率限幅（防阶跃） */
+    /* 期望俯仰角变化率限制：输入指令快速正负切换时平滑目标倾角 */
     {
-        static float s_last_pitch_sp = 0.0f;
-        float max_delta_sp = MAX_PITCH_SP_RATE * dt;
-        if (pitch_setpoint - s_last_pitch_sp >  max_delta_sp)
-            pitch_setpoint = s_last_pitch_sp + max_delta_sp;
-        else if (s_last_pitch_sp - pitch_setpoint >  max_delta_sp)
-            pitch_setpoint = s_last_pitch_sp - max_delta_sp;
-        s_last_pitch_sp = pitch_setpoint;
+        float pitch_clamped = pitch_setpoint;
+        float max_delta = MAX_PITCH_SP_RATE * dt;
+        if (pitch_setpoint > s_pitch_sp_last + max_delta)
+            pitch_setpoint = s_pitch_sp_last + max_delta;
+        else if (pitch_setpoint < s_pitch_sp_last - max_delta)
+            pitch_setpoint = s_pitch_sp_last - max_delta;
+        /* 被斜率限制削掉的部分同样做抗积分饱和 */
+        if (pitch_setpoint != pitch_clamped && fabsf(pid_speed.ki) > 1e-6f) {
+            pid_speed.integral -= (pitch_clamped - pitch_setpoint) / pid_speed.ki;
+        }
+        s_pitch_sp_last = pitch_setpoint;
     }
 
-    /* ========== 6. 转向外环（P）→ 期望差速 ========== */
-    bool reset_yaw_integral = (fabsf(target_angular_rate) < 1.0f);
+    /* ========== 5. 转向外环（P）→ 期望差速（%/°/s 语义） ========== */
+    bool reset_yaw_integral = (fabsf(target_angular_rate) < 1.0f); /* °/s */
     float diff_raw = pid_update(&pid_yaw_rate, target_angular_rate, current_yaw_rate,
                                 dt, reset_yaw_integral);
 
-    /* ★ 差速限幅：MAX_DIFF_OUT (40%) 替代原 100% */
     float diff_setpoint = diff_raw;
-    if (diff_setpoint > MAX_DIFF_OUT) {
-        diff_setpoint = MAX_DIFF_OUT;
+    if (diff_setpoint > 100.0f) {
+        diff_setpoint = 100.0f;
         if (fabsf(pid_yaw_rate.ki) > 1e-6f) {
             pid_yaw_rate.integral -= (diff_raw - diff_setpoint) / pid_yaw_rate.ki;
         }
-    } else if (diff_setpoint < -MAX_DIFF_OUT) {
-        diff_setpoint = -MAX_DIFF_OUT;
+    } else if (diff_setpoint < -100.0f) {
+        diff_setpoint = -100.0f;
         if (fabsf(pid_yaw_rate.ki) > 1e-6f) {
             pid_yaw_rate.integral -= (diff_raw - diff_setpoint) / pid_yaw_rate.ki;
         }
     }
 
-    /* ========== 7. 姿态内环（PD）→ 同向力矩 ========== */
+    /* ========== 6. 姿态内环（PD）→ 同向力矩 ========== */
     float pitch_error = pitch_setpoint - offset_pitch;
     float pitch_corr  = pid_pitch.kp * pitch_error - pid_pitch.kd * pitch_rate;
 
-    /* ★ 内环输出限幅：MAX_PITCH_OUT (60%) 替代原 100% */
+    const float MAX_PITCH_OUT = 100.0f;
     if (pitch_corr >  MAX_PITCH_OUT) pitch_corr =  MAX_PITCH_OUT;
     if (pitch_corr < -MAX_PITCH_OUT) pitch_corr = -MAX_PITCH_OUT;
 
-    /* ========== 8. 混控 ========== */
+    /* ========== 7. 混控 ========== */
     float left  = pitch_corr - diff_setpoint;
     float right = pitch_corr + diff_setpoint;
 
-    /* 安全保护（原有） */
+    /* 安全保护 */
+    if (fabsf(offset_pitch) > 40.0f) {
+        /* 可选：降低输出 */
+    }
     if (fabsf(offset_roll) > 40.0f) {
         left  = 0.0f;
         right = 0.0f;
     }
 
-    /* ★ 翻滚检测：pitch/yaw 角速度幅值 + 输出幅值同时超阈值 → 立即停机 */
-    {
-        static bool     s_flip_latched  = false;
-        static uint32_t s_flip_start_ms = 0;
-        uint32_t now_flip = xTaskGetTickCount() * portTICK_PERIOD_MS;
-
-        float gyro_mag = sqrtf(pitch_rate * pitch_rate
-                             + current_yaw_rate * current_yaw_rate);
-        float out_mag  = fmaxf(fabsf(left), fabsf(right));
-
-        if (!s_flip_latched) {
-            if (gyro_mag > FLIP_GYRO_THRESHOLD_DPS &&
-                out_mag  > FLIP_OUTPUT_THRESHOLD_PCT) {
-                ESP_LOGE(TAG, "FLIP detected! gyro=%.1f °/s, out=%.1f%% → STOP",
-                         gyro_mag, out_mag);
-                s_flip_latched  = true;
-                s_flip_start_ms = now_flip;
-                left  = 0.0f;
-                right = 0.0f;
-                pid_speed.integral    = 0.0f;   /* 清积分防恢复冲击 */
-                pid_yaw_rate.integral = 0.0f;
-            }
-        } else {
-            left  = 0.0f;
-            right = 0.0f;
-            if (now_flip - s_flip_start_ms > FLIP_LATCH_MS) {
-                s_flip_latched = false;
-                ESP_LOGI(TAG, "Flip latch expired, resuming");
-            }
-        }
-    }
+    /* 新驱动输出能力更强，按比例缩小控制输出，等效降低各环增益 */
+    left  *= CONTROL_OUTPUT_SCALE;
+    right *= CONTROL_OUTPUT_SCALE;
 
     *left_out  = fmaxf(-100.0f, fminf(100.0f, left));
     *right_out = fmaxf(-100.0f, fminf(100.0f, right));
 
     ESP_LOGI(TAG, "speed_integral: %.2f, speed_set: %.2f, Leftspeed: %.2f, RightSpeed: %.2f,pitch_setpoint:%.2f,pitch_angle:%.2f",
-             pid_speed.integral, target_linear_speed, current_left_speed, current_right_speed,
-             pitch_setpoint, offset_pitch);
+             pid_speed.integral, target_linear_speed, current_left_speed, current_right_speed, pitch_setpoint, offset_pitch);
 }
-
 // ========== 参数设置接口 ==========
 void attitude_set_pid(float flag, float kp, float ki, float kd) {
     if (flag == 1) {
@@ -376,7 +393,9 @@ void attitude_set_max_pitch(float max_pitch_deg) {
 }
 
 void attitude_clean_pid(void) {
-    current_linear_filt = 0.0f;
+    s_pitch_sp_last = 0.0f;
+    s_fall_stopped = false;
+    s_upright_ticks = 0;
     pid_pitch.integral = 0.0f;
     pid_pitch.prev_error = 0.0f;
     pid_pitch.prev_setpoint = 0.0f;

@@ -50,6 +50,7 @@ void app_main(void) {
 
     TickType_t last_wake      = xTaskGetTickCount();
     uint32_t   telemetry_tick = 0;
+float min_voltage = 20.0f;
 
     while (1) {
         /* ---------- 1) 距离上报（25Hz） ---------- */
@@ -59,8 +60,9 @@ void app_main(void) {
             // 只有"已连接且已订阅"才发，避免未连接时日志刷屏 + 无谓开销
             if (ble_control_is_connected()) {
                 char dist_data[48];
+                min_voltage=(motor_read_supply_voltage()<min_voltage)?motor_read_supply_voltage():min_voltage;
                 int n = snprintf(dist_data, sizeof(dist_data),
-                                 "V%.1f,T%.1f,%.1fV", speed, turn_rate, motor_read_supply_voltage());
+                                 "S%.1f,%.1fV", speed, min_voltage);
                 if (n > 0 && n < (int)sizeof(dist_data)) {
                     ble_control_send_data((uint8_t *)dist_data, (size_t)n);
                 }
