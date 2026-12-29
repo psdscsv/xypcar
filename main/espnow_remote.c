@@ -39,13 +39,6 @@ static uint32_t now_ms(void)
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 }
 
-static int16_t clamp_percent(int16_t v)
-{
-    if (v > 100) return 100;
-    if (v < -100) return -100;
-    return v;
-}
-
 /* 给遥控器 (发送方) 添加对端，以便回 ACK */
 static void add_peer_if_missing(const uint8_t *mac)
 {
@@ -99,8 +92,8 @@ static void recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *data, i
 
     const uint8_t *src = recv_info->src_addr;
 
-    int16_t throttle = clamp_percent(cmd.throttle);
-    int16_t steer    = clamp_percent(cmd.steer);
+    int16_t throttle = cmd.throttle;
+    int16_t steer    = cmd.steer;
 
     car_control_params_t params = {
         .stop         = cmd.stop ? 1 : 0,
