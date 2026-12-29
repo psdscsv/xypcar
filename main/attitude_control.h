@@ -34,7 +34,9 @@ extern "C" {
 
     /**
      * @brief 通用 PID 参数设置
-     * @param flag  1=速度外环, 2=俯仰内环, 3=偏航角速度外环
+     * @param flag  1=速度外环, 2=俯仰内环, 3=偏航角速度外环,
+     *              4=运动/恢复参数: kp=输出总缩放(CONTROL_OUTPUT_SCALE),
+     *                ki=恢复角度阈值 RECOVER_TILT_DEG(°), kd=恢复稳定拍数 RECOVER_STABLE_TICKS
      */
     void attitude_set_pid(float flag, float kp, float ki, float kd);
 

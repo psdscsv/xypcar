@@ -31,23 +31,12 @@ static SemaphoreHandle_t s_params_mutex = NULL;
 
 #define CONTROL_PERIOD_MS 20   /* 50Hz */
 
-/* 指令变化率限制：摇杆快速正负切换时，避免目标速度/转向阶跃直接
- * 变成大倾角指令（新驱动扭矩更大，指令阶跃很容易把车掀翻）。 */
-#define SPEED_ACCEL_LIMIT_MS2      4.0f   /* 正常目标速度变化率 (m/s²) */
-#define SPEED_BRAKE_LIMIT_MS2      8.0f   /* 反向/回中时先减到 0 的变化率 (m/s²) */
-#define TURN_ACCEL_LIMIT_DPS2    200.0f   /* 目标转向角速度变化率 (°/s²) */
-
 static void control_task(void *pvParameters) {
     car_control_params_t params;
     float left_spd, right_spd;              /* m/s */
     float target_linear_spd;                /* m/s */
     float target_angular_rate_dps;          /* °/s */
     float left_out, right_out;
-
-    /* 限速后的目标指令状态（仅 control_task 使用） */
-    static float s_target_speed_ramped = 0.0f;
-    static float s_target_turn_ramped  = 0.0f;
-    const float dt_ctrl = CONTROL_PERIOD_MS / 1000.0f;
 
     TickType_t last_wake = xTaskGetTickCount();
 
@@ -58,8 +47,6 @@ static void control_task(void *pvParameters) {
             motor_set_speed(0, 0);
             attitude_clean_pid();
             calibrate_zero_offset();
-            s_target_speed_ramped = 0.0f;
-            s_target_turn_ramped  = 0.0f;
             vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CONTROL_PERIOD_MS));
             continue;
         }
@@ -69,35 +56,9 @@ static void control_task(void *pvParameters) {
         speed = (left_spd + right_spd) / 2.0f;
         turn_rate = (right_spd - left_spd) / (2.0f * WHEEL_RADIUS) * (180.0f / M_PI);  /* °/s */
 
-        /* ---------- 目标速度限速：反向或回中时先按刹车斜率减到 0 ---------- */
-        float target_speed = params.target_speed;
-        bool need_brake = (target_speed * s_target_speed_ramped < 0.0f) ||
-                          (fabsf(target_speed) < 0.02f && fabsf(s_target_speed_ramped) > 0.02f);
-        if (need_brake) {
-            float step = SPEED_BRAKE_LIMIT_MS2 * dt_ctrl;
-            if (s_target_speed_ramped > 0.0f)
-                s_target_speed_ramped = fmaxf(0.0f, s_target_speed_ramped - step);
-            else
-                s_target_speed_ramped = fminf(0.0f, s_target_speed_ramped + step);
-        } else {
-            float step = SPEED_ACCEL_LIMIT_MS2 * dt_ctrl;
-            float diff = target_speed - s_target_speed_ramped;
-            if (diff >  step) diff =  step;
-            if (diff < -step) diff = -step;
-            s_target_speed_ramped += diff;
-        }
-
-        /* ---------- 目标转向角速度限速 ---------- */
-        {
-            float step = TURN_ACCEL_LIMIT_DPS2 * dt_ctrl;
-            float diff = params.target_turn - s_target_turn_ramped;
-            if (diff >  step) diff =  step;
-            if (diff < -step) diff = -step;
-            s_target_turn_ramped += diff;
-        }
-
-        target_linear_spd       = s_target_speed_ramped;
-        target_angular_rate_dps = s_target_turn_ramped;
+        /* 目标速度、目标转向角速度都不做变化率限制，直接使用遥控目标 */
+        target_linear_spd       = params.target_speed;
+        target_angular_rate_dps = params.target_turn;
 
         /* 级联控制：速度环(PI) + 姿态内环(PD) + 转向环(P) */
         attitude_stabilize_with_speed(target_linear_spd, target_angular_rate_dps,
