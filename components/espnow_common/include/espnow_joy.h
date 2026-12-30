@@ -12,6 +12,6 @@
 typedef struct __attribute__((packed)) {
     int16_t throttle;   /* 油门 -100 ~ +100，正 = 前进（推杆向上） */
     int16_t steer;      /* 转向 -100 ~ +100，正 = 右转（推杆向右） */
-    uint8_t stop;       /* 1 = 急停（摇杆按键按住），0 = 正常 */
-    uint8_t reserved;   /* 预留，填 0 */
+    uint8_t stop;       /* 1 = 急停锁存，0 = 正常 */
+    uint8_t reserved;   /* bit0: 模型导航切换脉冲（遥控器 BOOT 键，高有效，120ms） */
 } espnow_joy_cmd_t;

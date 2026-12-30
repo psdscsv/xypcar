@@ -361,10 +361,12 @@ void attitude_stabilize_with_speed(float target_linear_speed,   /* m/s */
 
     *left_out  = fmaxf(-100.0f, fminf(100.0f, left));
     *right_out = fmaxf(-100.0f, fminf(100.0f, right));
-
+ESP_LOGI(TAG,"left_speed:%.2f,right_speed:%.2f",current_left_speed,current_right_speed)
+    /*
     ESP_LOGI(TAG, "speed_integral: %.2f, speed_set: %.2f, Leftspeed: %.2f, RightSpeed: %.2f,pitch_setpoint:%.2f,pitch_angle:%.2f",
              pid_speed.integral, target_linear_speed, current_left_speed, current_right_speed, pitch_setpoint, offset_pitch);
-}
+*/
+             }
 // ========== 参数设置接口 ==========
 void attitude_set_pid(float flag, float kp, float ki, float kd) {
     if (flag == 1) {

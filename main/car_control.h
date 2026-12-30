@@ -20,7 +20,8 @@ extern float turn_rate;
 /* 控制来源：用于 ESP-NOW 遥控掉线保护，避免误停 BLE/Web 正在控制的小车 */
 typedef enum {
     CAR_CTRL_SOURCE_OTHER  = 0,  /* BLE / Web 等（默认，不参与遥控看门狗） */
-    CAR_CTRL_SOURCE_ESPNOW = 1,  /* ESP32-C3 摇杆遥控器 */
+    CAR_CTRL_SOURCE_ESPNOW = 1,  /* ESP32-C3 摇杆遥控器实际数据包 */
+    CAR_CTRL_SOURCE_ESPNOW_TIMEOUT = 2, /* 遥控掉线看门狗产生的停车，不锁 BLE */
 } car_ctrl_source_t;
 
 typedef struct {

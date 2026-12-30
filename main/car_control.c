@@ -30,6 +30,18 @@ static car_control_params_t s_params = {
 static SemaphoreHandle_t s_params_mutex = NULL;
 
 #define CONTROL_PERIOD_MS 20   /* 50Hz */
+/* BLE/Web 正在持续下发控制时，ESP-NOW 空闲/摇杆包不能覆盖它。
+ * 遥控器的急停（stop=1）不受这个优先级影响，并且会锁住 BLE。 */
+#define BLE_PRIORITY_WINDOW_MS 300
+
+static volatile bool s_espnow_stop_latched = false;
+static bool s_have_ble_update = false;
+static uint32_t s_last_ble_update_ms = 0;
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
 
 static void control_task(void *pvParameters) {
     car_control_params_t params;
@@ -53,9 +65,12 @@ static void control_task(void *pvParameters) {
 
         /* 获取当前轮速（m/s） */
         encoder_get_speed(&left_spd, &right_spd);
+        speed=left_spd;
+        turn_rate=right_spd;
+        /*
         speed = (left_spd + right_spd) / 2.0f;
-        turn_rate = (right_spd - left_spd) / (2.0f * WHEEL_RADIUS) * (180.0f / M_PI);  /* °/s */
-
+        turn_rate = (right_spd - left_spd) / (2.0f * WHEEL_RADIUS) * (180.0f / M_PI);  
+        */
         /* 目标速度、目标转向角速度都不做变化率限制，直接使用遥控目标 */
         target_linear_spd       = params.target_speed;
         target_angular_rate_dps = params.target_turn;
@@ -97,20 +112,48 @@ void car_control_init(void) {
 void car_control_update_params(const car_control_params_t *params) {
     if (params == NULL || s_params_mutex == NULL) return;
 
+    car_control_params_t local = *params;
+    const uint32_t now = now_ms();
+
+    if (local.source == CAR_CTRL_SOURCE_ESPNOW) {
+        if (local.stop) {
+            /* 遥控急停锁存：即使 BLE 之后继续发包也必须保持停车。 */
+            s_espnow_stop_latched = true;
+        } else {
+            s_espnow_stop_latched = false;
+            if (s_have_ble_update &&
+                (uint32_t)(now - s_last_ble_update_ms) < BLE_PRIORITY_WINDOW_MS) {
+                /* 模型导航/BLE 遥控正在控制，忽略 ESP-NOW 摇杆和空闲包。 */
+                ESP_LOGD(TAG, "Ignore ESP-NOW motion: BLE control is active");
+                return;
+            }
+        }
+    } else if (local.source == CAR_CTRL_SOURCE_ESPNOW_TIMEOUT) {
+        /* 遥控掉线保护产生的停车：只停一次，不锁 BLE，允许手机接管。 */
+    } else {
+        s_have_ble_update = true;
+        s_last_ble_update_ms = now;
+        if (s_espnow_stop_latched) {
+            local.stop = 1;
+            local.target_speed = 0.0f;
+            local.target_turn = 0.0f;
+        }
+    }
+
     xSemaphoreTake(s_params_mutex, portMAX_DELAY);
-    s_params = *params;
+    s_params = local;
     xSemaphoreGive(s_params_mutex);
 
     /* 更新 PID */
-    attitude_set_pid(s_params.pid_flag,
-                     params->pid_kp,
-                     params->pid_ki,
-                     params->pid_kd);
+    attitude_set_pid(local.pid_flag,
+                     local.pid_kp,
+                     local.pid_ki,
+                     local.pid_kd);
 
     ESP_LOGD(TAG,
              "Params: v=%.2f m/s, w=%.2f °/s, PID=(%.2f,%.2f,%.2f)",
-             params->target_speed, params->target_turn,
-             params->pid_kp, params->pid_ki, params->pid_kd);
+             local.target_speed, local.target_turn,
+             local.pid_kp, local.pid_ki, local.pid_kd);
 }
 
 void car_control_get_params(car_control_params_t *params) {

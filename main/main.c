@@ -59,10 +59,13 @@ float min_voltage = 20.0f;
 
             // 只有"已连接且已订阅"才发，避免未连接时日志刷屏 + 无谓开销
             if (ble_control_is_connected()) {
-                char dist_data[48];
+                char dist_data[80];
                 min_voltage=(motor_read_supply_voltage()<min_voltage)?motor_read_supply_voltage():min_voltage;
                 int n = snprintf(dist_data, sizeof(dist_data),
-                                 "S%.1f,%.1fV", speed, min_voltage);
+                                 "L%.1f,R%.1f,%.1fV,RS=%d,NV=%lu",
+                                 speed,turn_rate, min_voltage,
+                                 espnow_remote_stop_latched() ? 1 : 0,
+                                 (unsigned long)espnow_remote_nav_event_count());
                 if (n > 0 && n < (int)sizeof(dist_data)) {
                     ble_control_send_data((uint8_t *)dist_data, (size_t)n);
                 }

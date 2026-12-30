@@ -25,7 +25,8 @@ static const char *TAG = "BLECtrl";
 #define PKG_TOTAL_LEN 25
 
 // 看门狗配置
-#define BLE_WD_PERIOD_MS        2000
+#define BLE_WD_PERIOD_MS        50    /* 缩短轮询周期，及时检测控制指令超时 */
+#define BLE_CMD_TIMEOUT_MS      300   /* App 松手停发包后，超时把目标速度/转向归零 */
 
 // ========== 内部状态 ==========
 static uint8_t  rx_buffer[PKG_TOTAL_LEN];
@@ -41,6 +42,8 @@ static volatile bool     is_connected     = false;
 static volatile bool     s_notify_enabled = false;
 static volatile bool     s_adv_running    = false;
 static volatile uint32_t s_last_rx_ms     = 0;
+static volatile uint32_t s_last_cmd_ms    = 0;
+static volatile bool     s_cmd_timeout_sent = false;
 
 // 函数声明
 static void gatts_event_handler(esp_gatts_cb_event_t event,
@@ -128,6 +131,8 @@ static void handle_control_write(esp_ble_gatts_cb_param_t *param)
                 .pid_ki       = ki,
                 .pid_kd       = kd,
             };
+            s_last_cmd_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            s_cmd_timeout_sent = false;
             car_control_update_params(&params);
         } else {
             ESP_LOGW(TAG, "Packet parse failed");
@@ -178,6 +183,26 @@ static void ble_watchdog_task(void *arg)
     (void)arg;
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(BLE_WD_PERIOD_MS));
+
+        // 已连接但超过 BLE_CMD_TIMEOUT_MS 没收到有效控制包：
+        // App 松开摇杆后会停止发包，这里把目标速度/转向归零，保持平衡环继续工作。
+        if (is_connected && !s_cmd_timeout_sent) {
+            uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            if ((uint32_t)(now - s_last_cmd_ms) >= BLE_CMD_TIMEOUT_MS) {
+                s_cmd_timeout_sent = true;
+                car_control_params_t zero_cmd = {
+                    .stop         = 0,
+                    .target_speed = 0.0f,
+                    .target_turn  = 0.0f,
+                    .pid_flag     = 0.0f,
+                    .pid_kp       = 0.0f,
+                    .pid_ki       = 0.0f,
+                    .pid_kd       = 0.0f,
+                };
+                car_control_update_params(&zero_cmd);
+                ESP_LOGW(TAG, "BLE command timeout (%d ms): target -> 0", BLE_CMD_TIMEOUT_MS);
+            }
+        }
 
         // 只处理广播丢失；连接断开交给 BLE 协议栈
         if (!is_connected && !s_adv_running) {
@@ -266,6 +291,8 @@ static void gatts_event_handler(esp_gatts_cb_event_t event,
         s_adv_running    = false;
         gatts_conn_id    = param->connect.conn_id;
         s_last_rx_ms     = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        s_last_cmd_ms    = s_last_rx_ms;
+        s_cmd_timeout_sent = false;
         break;
 
     case ESP_GATTS_DISCONNECT_EVT:

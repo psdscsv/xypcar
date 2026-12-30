@@ -6,7 +6,7 @@
 #include <stdbool.h>
 
 // 编码器原始PPR（每转脉冲数，未经倍频）
-#define PPR_RAW 69
+#define PPR_RAW 110
 // 轮子半径（米）
 #define WHEEL_RADIUS 0.1f
 // 最大线速度（米/秒）

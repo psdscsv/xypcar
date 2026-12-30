@@ -34,6 +34,14 @@ static const char *TAG = "ESPNOW_REMOTE";
 static volatile uint32_t s_last_rx_ms   = 0;
 static volatile bool     s_link_active = false;
 
+/* 最近一次遥控器的急停锁存状态（供 BLE 遥测回传给 App）。 */
+static volatile bool     s_stop_latched = false;
+/* 遥控器 BOOT 键通过 reserved bit0 发送短脉冲；上升沿计数。
+ * App 根据这个计数变化来启停模型导航。 */
+static volatile uint32_t s_nav_event_count = 0;
+static bool              s_nav_bit_initialized = false;
+static bool              s_nav_bit_last = false;
+
 static uint32_t now_ms(void)
 {
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
@@ -92,6 +100,22 @@ static void recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *data, i
 
     const uint8_t *src = recv_info->src_addr;
 
+    const bool remote_stop = cmd.stop != 0;
+    s_stop_latched = remote_stop;
+
+    const bool nav_bit = (cmd.reserved & 0x01U) != 0;
+    if (!s_nav_bit_initialized) {
+        s_nav_bit_initialized = true;
+        s_nav_bit_last = nav_bit;
+    } else {
+        if (nav_bit && !s_nav_bit_last && !remote_stop) {
+            s_nav_event_count++;
+            ESP_LOGI(TAG, "Remote nav toggle event #%lu",
+                     (unsigned long)s_nav_event_count);
+        }
+        s_nav_bit_last = nav_bit;
+    }
+
     int16_t throttle = cmd.throttle;
     int16_t steer    = cmd.steer;
 
@@ -148,7 +172,7 @@ static void link_watchdog_task(void *arg)
                 .pid_kp       = 0.0f,
                 .pid_ki       = 0.0f,
                 .pid_kd       = 0.0f,
-                .source       = CAR_CTRL_SOURCE_ESPNOW,
+                .source       = CAR_CTRL_SOURCE_ESPNOW_TIMEOUT,
             };
             car_control_update_params(&stop);
             ESP_LOGW(TAG, "Remote link lost (>%d ms), stopping car", REMOTE_LINK_TIMEOUT_MS);
@@ -174,4 +198,14 @@ void espnow_remote_init(void)
     xTaskCreate(link_watchdog_task, "espnow_wd", 3072, NULL, 4, NULL);
 
     ESP_LOGI(TAG, "ESP-NOW remote receiver ready on channel %d", ESPNOW_CHANNEL);
+}
+
+bool espnow_remote_stop_latched(void)
+{
+    return s_stop_latched;
+}
+
+uint32_t espnow_remote_nav_event_count(void)
+{
+    return s_nav_event_count;
 }

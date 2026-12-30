@@ -17,6 +17,13 @@ static const char *TAG = "MOTOR";
 
 #define MAX_MOTOR_OUTPUT_PERCENT  90.0f   /* 最终 PWM 最大百分比（原 70，提到 90 释放加速能力） */
 
+/* 左右通道输出微调（1.0 = 不补偿）：
+ * 实测 M1/左路(GPIO4/5, CH1) 输出比 M2/右路(GPIO6/7, CH2) 低约 13%，
+ * 在死区补偿之后、最大输出限幅之前对 M1 指令做放大补偿。
+ * 若调整后变成向左偏，可适当减小；若仍偏左，可适当增大（如 1.20~1.25）。 */
+#define MOTOR_OUTPUT_TRIM_M1  1.00f
+#define MOTOR_OUTPUT_TRIM_M2  1.05f
+
 // ========== 12V 电压检测 ==========
 // 12V --[47k]--+--[10k]-- GND
 //              |
@@ -224,6 +231,10 @@ void motor_set_speed(float left_percent, float right_percent)
     /* 死区补偿：先补偿，再做限幅和 PWM 输出 */
     left_percent  = apply_deadzone_compensation(left_percent);
     right_percent = apply_deadzone_compensation(right_percent);
+
+    /* 左右通道输出微调，补偿 M1/M2 通道的输出差异 */
+    left_percent  *= MOTOR_OUTPUT_TRIM_M1;
+    right_percent *= MOTOR_OUTPUT_TRIM_M2;
 
     /* 电机最大输出限制（死区补偿后再限，防止补偿放大后超限） */
     if (left_percent >  MAX_MOTOR_OUTPUT_PERCENT) left_percent  =  MAX_MOTOR_OUTPUT_PERCENT;
