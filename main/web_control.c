@@ -8,14 +8,13 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
-#include "attitude_control.h"
 #include "car_control.h"          // 新增
 
 static const char *TAG = "WebCtrl";
 
-// 物理参数配置
-#define MAX_LINEAR_SPEED_PPS   800.0f   // 最大线速度 (脉冲/秒)，根据实际电机最大转速调整
-#define MAX_TURN_RATE_DPS      200.0f   // 最大转向角速度 (度/秒)
+// 物理参数配置（car_control 统一使用 m/s 与 °/s）
+#define MAX_LINEAR_SPEED_MS    1.0f     // 最大线速度 (m/s)
+#define MAX_TURN_RATE_DPS      100.0f   // 最大转向角速度 (度/秒)
 
 // 非线性映射函数（保持不变）
 static int map_joystick(int input, int deadzone, int min_out, float curve) {
@@ -48,7 +47,7 @@ static esp_err_t joystick_api_handler(httpd_req_t *req) {
     int rx_mapped = map_joystick(rx, 10, 10, 1.2);   // 转向也可适当映射
 
     // 转换为目标值
-    float target_speed = (float)ly_mapped / 100.0f * MAX_LINEAR_SPEED_PPS;
+    float target_speed = (float)ly_mapped / 100.0f * MAX_LINEAR_SPEED_MS;
     float target_turn  = (float)rx_mapped / 100.0f * MAX_TURN_RATE_DPS;
 
     // 构建控制参数
@@ -65,7 +64,7 @@ static esp_err_t joystick_api_handler(httpd_req_t *req) {
     // 更新到小车控制模块
     car_control_update_params(&params);
 
-    ESP_LOGI(TAG, "Web: ly=%d -> speed=%.1f pps, rx=%d -> turn=%.1f dps, stop=%d",
+    ESP_LOGI(TAG, "Web: ly=%d -> speed=%.2f m/s, rx=%d -> turn=%.1f dps, stop=%d",
              ly_mapped, target_speed, rx_mapped, target_turn, params.stop);
 
     httpd_resp_set_type(req, "text/plain");

@@ -1,30 +1,32 @@
+// motor_control.c
+// DRV8871 双路驱动 + 电池电压采样。
+//
+// DRV8871 真值表（每路）：
+//   IN1=0, IN2=0 -> coast（高阻）
+//   IN1=1, IN2=0 -> OUT1 高 / OUT2 低
+//   IN1=0, IN2=1 -> OUT1 低 / OUT2 高
+//   IN1=1, IN2=1 -> brake（慢衰减刹车）
+// 这里用 sign-magnitude：一路 PWM、另一路恒低；PWM 关闭期间为 coast。
+// 20kHz 高于可听范围，10bit 分辨率（0.1%）。
 #include "motor_control.h"
+#include "control_config.h"
 #include "driver/ledc.h"
 #include "driver/gpio.h"
-#include "esp_adc/adc_oneshot.h"      
-#include "esp_adc/adc_cali.h"         
-#include "esp_adc/adc_cali_scheme.h"    
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 #include "esp_log.h"
 #include <math.h>
 
 static const char *TAG = "MOTOR";
 
-// ========== 电机引脚 ==========
-#define M1_IN1_GPIO 4
+/* ============ 电机引脚（沿用新 PCB：每路一片 DRV8871） ============ */
+#define M1_IN1_GPIO 4   // 左电机
 #define M1_IN2_GPIO 5
-#define M2_IN3_GPIO 6
-#define M2_IN4_GPIO 7
+#define M2_IN1_GPIO 6   // 右电机
+#define M2_IN2_GPIO 7
 
-#define MAX_MOTOR_OUTPUT_PERCENT  90.0f   /* 最终 PWM 最大百分比（原 70，提到 90 释放加速能力） */
-
-/* 左右通道输出微调（1.0 = 不补偿）：
- * 实测 M1/左路(GPIO4/5, CH1) 输出比 M2/右路(GPIO6/7, CH2) 低约 13%，
- * 在死区补偿之后、最大输出限幅之前对 M1 指令做放大补偿。
- * 若调整后变成向左偏，可适当减小；若仍偏左，可适当增大（如 1.20~1.25）。 */
-#define MOTOR_OUTPUT_TRIM_M1  1.00f
-#define MOTOR_OUTPUT_TRIM_M2  1.05f
-
-// ========== 12V 电压检测 ==========
+/* ============ 12V 电压检测 ============ */
 // 12V --[47k]--+--[10k]-- GND
 //              |
 //            GPIO3 (ESP32-S3: ADC1_CH2)
@@ -37,20 +39,24 @@ static const char *TAG = "MOTOR";
 #define VBAT_DIV_RATIO       ((VBAT_R_TOP_K + VBAT_R_BOT_K) / VBAT_R_BOT_K)  // 5.7
 #define VBAT_AVG_SAMPLES     8
 
-// ========== LEDC 配置（原样保留）==========
-#define LEDC_TIMER LEDC_TIMER_0
-#define LEDC_MODE  LEDC_LOW_SPEED_MODE
-#define LEDC_FREQ_HZ     20000
-#define LEDC_DUTY_RES    LEDC_TIMER_8_BIT
-#define CH_M1_FWD LEDC_CHANNEL_0
-#define CH_M1_REV LEDC_CHANNEL_1
-#define CH_M2_FWD LEDC_CHANNEL_2
-#define CH_M2_REV LEDC_CHANNEL_3
+/* ============ LEDC ============ */
+#define LEDC_TIMER           LEDC_TIMER_0
+#define LEDC_MODE            LEDC_LOW_SPEED_MODE
+#define LEDC_FREQ_HZ         20000
+#define LEDC_DUTY_RES        LEDC_TIMER_10_BIT
+#define LEDC_DUTY_MAX        1023
+#define CH_M1_FWD            LEDC_CHANNEL_0
+#define CH_M1_REV            LEDC_CHANNEL_1
+#define CH_M2_FWD            LEDC_CHANNEL_2
+#define CH_M2_REV            LEDC_CHANNEL_3
 
-// ADC 句柄
 static adc_oneshot_unit_handle_t s_adc_handle  = NULL;
 static adc_cali_handle_t         s_cali_handle = NULL;
 static bool                      s_cali_ready  = false;
+
+/* 缓存的电池电压：只有控制任务会刷新，其他任务只读。 */
+static float s_vbat = MOTOR_NOMINAL_VBAT;
+static bool  s_vbat_valid = false;
 
 static void battery_adc_init(void)
 {
@@ -67,7 +73,6 @@ static void battery_adc_init(void)
     };
     ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc_handle, VBAT_ADC_CHANNEL, &chan_cfg));
 
-    // 校准（ESP32-S3 支持 curve fitting）
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
     adc_cali_curve_fitting_config_t cali_cfg = {
         .unit_id  = VBAT_ADC_UNIT,
@@ -97,9 +102,10 @@ static void battery_adc_init(void)
     ESP_LOGI(TAG, "Battery ADC ready: ADC1 ch2 (GPIO3), ratio=%.2f", VBAT_DIV_RATIO);
 }
 
-float motor_read_supply_voltage(void)
+/* 返回一次电池电压测量值；失败返回 -1。 */
+static float battery_measure(void)
 {
-    if (s_adc_handle == NULL) return 0.0f;
+    if (s_adc_handle == NULL) return -1.0f;
 
     int sum_mv = 0;
     int valid  = 0;
@@ -109,188 +115,172 @@ float motor_read_supply_voltage(void)
             continue;
         }
         int mv = 0;
-        if (s_cali_ready && adc_cali_raw_to_voltage(s_cali_handle, raw, &mv) == ESP_OK) {
-            sum_mv += mv;
-            valid++;
-        } else if (!s_cali_ready) {
-            sum_mv += (int)((float)raw * 3300.0f / 4095.0f + 0.5f);
-            valid++;
+        if (s_cali_ready) {
+            if (adc_cali_raw_to_voltage(s_cali_handle, raw, &mv) != ESP_OK) continue;
+        } else {
+            mv = (int)((float)raw * 3300.0f / 4095.0f + 0.5f);
         }
+        sum_mv += mv;
+        valid++;
     }
-    if (valid == 0) return 0.0f;
-
-    float v_adc = ((float)sum_mv / (float)valid) / 1000.0f;  // mV → V
-    return v_adc * VBAT_DIV_RATIO;
+    if (valid == 0) return -1.0f;
+    return ((float)sum_mv / (float)valid) / 1000.0f * VBAT_DIV_RATIO;
 }
 
-/**
- * @brief 死区补偿
- *  - 0.5% 以下视为 0，避免悬空噪声
- *  - 0.5% ~ 10% 线性映射到 31% ~ 35%（刚好越过物理死区），
- *    保证小控制量也能让轮子转起来，消除"低速指令车不动"的陷阱
- *  - 10% ~ 100% 线性映射到 35% ~ 100%
- *
- *  说明：原实现在 <10% 时不做补偿直接输出，而电机物理死区约 30%，
- *  导致 0.3 m/s 以下的目标速度根本无法起步，必须把指令加到很大才有反应。
- */
-static float apply_deadzone_compensation(float percent)
+float motor_update_supply_voltage(void)
 {
-    if (fabsf(percent) < MOTOR_MIN_COMMAND) return 0.0f;
+    float v = battery_measure();
+    if (v > MOTOR_MIN_TRUSTED_VBAT && v < MOTOR_MAX_TRUSTED_VBAT) {
+        if (!s_vbat_valid) {
+            s_vbat = v;
+            s_vbat_valid = true;
+        } else {
+            s_vbat += 0.25f * (v - s_vbat);
+        }
+    } else if (v > 0.0f) {
+        ESP_LOGW(TAG, "Battery voltage reading out of range: %.2f V", v);
+    }
+    return s_vbat;
+}
 
-    float sign = (percent > 0.0f) ? 1.0f : -1.0f;
-    float mag  = fabsf(percent);
+float motor_read_supply_voltage(void)
+{
+    return s_vbat;
+}
 
-    const float COMP_START = 10.0f;
-    const float MIN_EFF    = MOTOR_DEADZONE_PERCENT + 1.0f;   // 31%，保证能转
-    const float SMALL_END  = 35.0f;                           // 10% 命令 → 35%
+float motor_max_voltage(void)
+{
+    float vbat = s_vbat_valid ? s_vbat : MOTOR_NOMINAL_VBAT;
+    return vbat * MOTOR_MAX_DUTY_FRACTION;
+}
 
-    float comp;
-    if (mag < COMP_START) {
-        /* 小命令区：线性映射到 [MIN_EFF, SMALL_END]，不落进死区 */
-        float t = (mag - MOTOR_MIN_COMMAND) / (COMP_START - MOTOR_MIN_COMMAND);
-        if (t < 0.0f) t = 0.0f;
-        if (t > 1.0f) t = 1.0f;
-        comp = MIN_EFF + t * (SMALL_END - MIN_EFF);
+static int volts_to_duty(float volts, float vbat)
+{
+    float duty = fabsf(volts) / vbat * (float)LEDC_DUTY_MAX;
+    if (duty < 0.0f) duty = 0.0f;
+    if (duty > (float)LEDC_DUTY_MAX) duty = (float)LEDC_DUTY_MAX;
+    return (int)(duty + 0.5f);
+}
+
+static void set_hbridge(int fwd_ch, int rev_ch, float volts, float vbat)
+{
+    int duty = (volts == 0.0f) ? 0 : volts_to_duty(volts, vbat);
+    if (volts > 0.0f) {
+        ledc_set_duty(LEDC_MODE, fwd_ch, duty);
+        ledc_set_duty(LEDC_MODE, rev_ch, 0);
+    } else if (volts < 0.0f) {
+        ledc_set_duty(LEDC_MODE, fwd_ch, 0);
+        ledc_set_duty(LEDC_MODE, rev_ch, duty);
     } else {
-        /* 大命令区：线性映射到 [SMALL_END, 100] */
-        comp = SMALL_END + (mag - COMP_START) * (100.0f - SMALL_END)
-                                        / (100.0f - COMP_START);
+        ledc_set_duty(LEDC_MODE, fwd_ch, 0);
+        ledc_set_duty(LEDC_MODE, rev_ch, 0);
     }
-
-    if (comp > 100.0f) comp = 100.0f;
-    return sign * comp;
+    ledc_update_duty(LEDC_MODE, fwd_ch);
+    ledc_update_duty(LEDC_MODE, rev_ch);
 }
 
-/**
- * @brief 内部函数：将百分比转换为占空比值（0-255）
- */
-static int percent_to_duty(float percent)
+void motor_coast(void)
 {
-    if (percent < 0)
-        percent = 0;
-    if (percent > 100)
-        percent = 100;
-    return (int)(percent * 255.0f / 100.0f + 0.5f);
+    ledc_set_duty(LEDC_MODE, CH_M1_FWD, 0);
+    ledc_set_duty(LEDC_MODE, CH_M1_REV, 0);
+    ledc_set_duty(LEDC_MODE, CH_M2_FWD, 0);
+    ledc_set_duty(LEDC_MODE, CH_M2_REV, 0);
+    ledc_update_duty(LEDC_MODE, CH_M1_FWD);
+    ledc_update_duty(LEDC_MODE, CH_M1_REV);
+    ledc_update_duty(LEDC_MODE, CH_M2_FWD);
+    ledc_update_duty(LEDC_MODE, CH_M2_REV);
 }
 
-void motor_init(void)
+void motor_set_voltage(float left_volts, float right_volts)
 {
+    float vbat = s_vbat_valid ? s_vbat : MOTOR_NOMINAL_VBAT;
+    float vmax = vbat * MOTOR_MAX_DUTY_FRACTION;
 
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << M1_IN1_GPIO) | (1ULL << M1_IN2_GPIO) |
-                        (1ULL << M2_IN3_GPIO) | (1ULL << M2_IN4_GPIO),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE};
-    gpio_config(&io_conf);
-    gpio_set_level(M1_IN1_GPIO, 0);
-    gpio_set_level(M1_IN2_GPIO, 0);
-    gpio_set_level(M2_IN3_GPIO, 0);
-    gpio_set_level(M2_IN4_GPIO, 0);
+    if (!isfinite(left_volts))  left_volts  = 0.0f;
+    if (!isfinite(right_volts)) right_volts = 0.0f;
 
-    ledc_timer_config_t timer_conf = {
-        .speed_mode = LEDC_MODE,
-        .timer_num = LEDC_TIMER,
-        .duty_resolution = LEDC_DUTY_RES,
-        .freq_hz = LEDC_FREQ_HZ,
-        .clk_cfg = LEDC_AUTO_CLK};
-    ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
+    /* 先按当前电池可输出的最大电压限幅，再做通道微调与方向处理。 */
+    if (left_volts >  vmax) left_volts  =  vmax;
+    if (left_volts < -vmax) left_volts  = -vmax;
+    if (right_volts >  vmax) right_volts =  vmax;
+    if (right_volts < -vmax) right_volts = -vmax;
 
-    ledc_channel_config_t ch_conf = {
-        .speed_mode = LEDC_MODE,
-        .timer_sel = LEDC_TIMER,
-        .hpoint = 0,
-        .flags.output_invert = 0};
+    left_volts  *= MOTOR_LEFT_TRIM;
+    right_volts *= MOTOR_RIGHT_TRIM;
 
-    ch_conf.gpio_num = M1_IN1_GPIO;
-    ch_conf.channel = CH_M1_FWD;
-    ch_conf.duty = 0;
-    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
+#if MOTOR_LEFT_INVERT
+    left_volts = -left_volts;
+#endif
+#if MOTOR_RIGHT_INVERT
+    right_volts = -right_volts;
+#endif
 
-    ch_conf.gpio_num = M1_IN2_GPIO;
-    ch_conf.channel = CH_M1_REV;
-    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
-
-    ch_conf.gpio_num = M2_IN3_GPIO;
-    ch_conf.channel = CH_M2_FWD;
-    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
-
-    ch_conf.gpio_num = M2_IN4_GPIO;
-    ch_conf.channel = CH_M2_REV;
-    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
-
-    battery_adc_init();
-
-    motor_set_speed(0, 0);
-    ESP_LOGI(TAG, "Motor driver initialized");
+    set_hbridge(CH_M1_FWD, CH_M1_REV, left_volts, vbat);
+    set_hbridge(CH_M2_FWD, CH_M2_REV, right_volts, vbat);
 }
 
 void motor_set_speed(float left_percent, float right_percent)
 {
-    /* 死区补偿：先补偿，再做限幅和 PWM 输出 */
-    left_percent  = apply_deadzone_compensation(left_percent);
-    right_percent = apply_deadzone_compensation(right_percent);
+    float vbat = s_vbat_valid ? s_vbat : MOTOR_NOMINAL_VBAT;
+    motor_set_voltage(left_percent  * 0.01f * vbat,
+                      right_percent * 0.01f * vbat);
+}
 
-    /* 左右通道输出微调，补偿 M1/M2 通道的输出差异 */
-    left_percent  *= MOTOR_OUTPUT_TRIM_M1;
-    right_percent *= MOTOR_OUTPUT_TRIM_M2;
+void motor_init(void)
+{
+    /* 先把四个输入脚拉低（coast），再交给 LEDC 接管。 */
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << M1_IN1_GPIO) | (1ULL << M1_IN2_GPIO) |
+                        (1ULL << M2_IN1_GPIO) | (1ULL << M2_IN2_GPIO),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+    gpio_set_level(M1_IN1_GPIO, 0);
+    gpio_set_level(M1_IN2_GPIO, 0);
+    gpio_set_level(M2_IN1_GPIO, 0);
+    gpio_set_level(M2_IN2_GPIO, 0);
 
-    /* 电机最大输出限制（死区补偿后再限，防止补偿放大后超限） */
-    if (left_percent >  MAX_MOTOR_OUTPUT_PERCENT) left_percent  =  MAX_MOTOR_OUTPUT_PERCENT;
-    if (left_percent < -MAX_MOTOR_OUTPUT_PERCENT) left_percent  = -MAX_MOTOR_OUTPUT_PERCENT;
-    if (right_percent >  MAX_MOTOR_OUTPUT_PERCENT) right_percent =  MAX_MOTOR_OUTPUT_PERCENT;
-    if (right_percent < -MAX_MOTOR_OUTPUT_PERCENT) right_percent = -MAX_MOTOR_OUTPUT_PERCENT;
+    ledc_timer_config_t timer_conf = {
+        .speed_mode      = LEDC_MODE,
+        .timer_num       = LEDC_TIMER,
+        .duty_resolution = LEDC_DUTY_RES,
+        .freq_hz         = LEDC_FREQ_HZ,
+        .clk_cfg         = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
 
-    // 限制范围
-    if (left_percent > 100.0f)
-        left_percent = 100.0f;
-    if (left_percent < -100.0f)
-        left_percent = -100.0f;
-    if (right_percent > 100.0f)
-        right_percent = 100.0f;
-    if (right_percent < -100.0f)
-        right_percent = -100.0f;
+    ledc_channel_config_t ch_conf = {
+        .speed_mode      = LEDC_MODE,
+        .timer_sel       = LEDC_TIMER,
+        .hpoint          = 0,
+        .duty            = 0,
+        .intr_type       = LEDC_INTR_DISABLE,
+        .flags.output_invert = 0,
+    };
 
-    right_percent=-right_percent; // 右电机方向反向
-    int left_duty = percent_to_duty(fabsf(left_percent));
-    int right_duty = percent_to_duty(fabsf(right_percent));
+    ch_conf.gpio_num = M1_IN1_GPIO;
+    ch_conf.channel  = CH_M1_FWD;
+    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
 
-    // 左电机
-    if (left_percent > 0)
-    {
-        ledc_set_duty(LEDC_MODE, CH_M1_FWD, left_duty);
-        ledc_set_duty(LEDC_MODE, CH_M1_REV, 0);
-    }
-    else if (left_percent < 0)
-    {
-        ledc_set_duty(LEDC_MODE, CH_M1_FWD, 0);
-        ledc_set_duty(LEDC_MODE, CH_M1_REV, left_duty);
-    }
-    else
-    {
-        ledc_set_duty(LEDC_MODE, CH_M1_FWD, 0);
-        ledc_set_duty(LEDC_MODE, CH_M1_REV, 0);
-    }
-    ledc_update_duty(LEDC_MODE, CH_M1_FWD);
-    ledc_update_duty(LEDC_MODE, CH_M1_REV);
+    ch_conf.gpio_num = M1_IN2_GPIO;
+    ch_conf.channel  = CH_M1_REV;
+    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
 
-    // 右电机
-    if (right_percent > 0)
-    {
-        ledc_set_duty(LEDC_MODE, CH_M2_FWD, right_duty);
-        ledc_set_duty(LEDC_MODE, CH_M2_REV, 0);
-    }
-    else if (right_percent < 0)
-    {
-        ledc_set_duty(LEDC_MODE, CH_M2_FWD, 0);
-        ledc_set_duty(LEDC_MODE, CH_M2_REV, right_duty);
-    }
-    else
-    {
-        ledc_set_duty(LEDC_MODE, CH_M2_FWD, 0);
-        ledc_set_duty(LEDC_MODE, CH_M2_REV, 0);
-    }
-    ledc_update_duty(LEDC_MODE, CH_M2_FWD);
-    ledc_update_duty(LEDC_MODE, CH_M2_REV);
+    ch_conf.gpio_num = M2_IN1_GPIO;
+    ch_conf.channel  = CH_M2_FWD;
+    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
+
+    ch_conf.gpio_num = M2_IN2_GPIO;
+    ch_conf.channel  = CH_M2_REV;
+    ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
+
+    battery_adc_init();
+    motor_update_supply_voltage();
+
+    motor_coast();
+    ESP_LOGI(TAG, "DRV8871 x2 ready: PWM %d Hz, 10-bit, Vbat=%.2fV, invert L/R=%d/%d",
+             LEDC_FREQ_HZ, s_vbat, MOTOR_LEFT_INVERT, MOTOR_RIGHT_INVERT);
 }

@@ -1,4 +1,7 @@
 // attitude_control.h
+// 姿态估计：MPU6050 加速度计 + 陀螺仪互补滤波。
+// 新控制方案不再需要“期望俯仰角 → 姿态环 → 电机”的倒立摆平衡环，
+// 本模块只负责给出可信的车体俯仰/横滚角、俯仰角速度和偏航角速度。
 #ifndef ATTITUDE_CONTROL_H
 #define ATTITUDE_CONTROL_H
 
@@ -8,43 +11,41 @@
 extern "C" {
 #endif
 
-    /**
-     * @brief 初始化姿态控制（MPU6050 已初始化）
-     */
-    void attitude_init(void);
+/**
+ * @brief 初始化姿态估计：陀螺仪零偏校准 + 初始姿态。
+ *        要求上电后车体静止（约 0.6s）。
+ * @return true 成功，false 传感器不可用
+ */
+bool attitude_init(void);
 
-    /**
-     * @brief 获取当前偏航角速度（单位：度/秒）
-     * @param yaw_rate 输出偏航角速度
-     */
-    void attitude_get_yaw_rate(float *yaw_rate);
+/**
+ * @brief 采一次 IMU 并更新姿态滤器（每个控制周期调用）。
+ * @return true 本次数据有效；false 表示 I2C 读取失败/数据非法
+ */
+bool attitude_update(void);
 
-    /**
-     * @brief 姿态与速度/角速度稳定控制（级联控制）
-     * @param target_linear_speed   目标线速度 (m/s)
-     * @param target_angular_rate   目标转向角速度 (度/秒，正右转)
-     * @param current_left_speed    当前左轮线速度 (m/s)
-     * @param current_right_speed   当前右轮线速度 (m/s)
-     * @param left_out              输出左电机百分比 (-100 ~ 100)
-     * @param right_out             输出右电机百分比
-     */
-    void attitude_stabilize_with_speed(float target_linear_speed, float target_angular_rate,
-                                       float current_left_speed, float current_right_speed,
-                                       float *left_out, float *right_out);
+/**
+ * @brief 获取相对“竖直零位”的俯仰/横滚角（度）。
+ *        pitch 正 = 车体向车头方向倾斜（沿用旧代码约定）。
+ */
+void attitude_get_angles(float *pitch_deg, float *roll_deg);
 
-    /**
-     * @brief 通用 PID 参数设置
-     * @param flag  1=速度外环, 2=俯仰内环, 3=偏航角速度外环,
-     *              4=运动/恢复参数: kp=输出总缩放(CONTROL_OUTPUT_SCALE),
-     *                ki=恢复角度阈值 RECOVER_TILT_DEG(°), kd=恢复稳定拍数 RECOVER_STABLE_TICKS
-     */
-    void attitude_set_pid(float flag, float kp, float ki, float kd);
+/** @brief 俯仰角速度（°/s，已低通） */
+float attitude_get_pitch_rate_dps(void);
 
-    void attitude_set_max_pitch(float max_pitch_deg);             // 设置最大期望俯仰角（度）
-    void attitude_clean_pid(void);
+/** @brief 偏航角速度（°/s，已低通；+Z 逆时针为正，即左转为正） */
+float attitude_get_yaw_rate_dps(void);
 
-    void attitude_set_zero_offset(float roll_off, float pitch_off);
-    void calibrate_zero_offset(void);
+/**
+ * @brief 静止时自动把当前姿态设为竖直零位。
+ *        只有 allow=true（轮子停转、电机无输出）时才工作；
+ *        内部带“接近竖直 + 连续稳定”判定，避免车被拿起/倾斜时误调零。
+ * @param allow 是否允许调零
+ */
+void attitude_level_calibrate(bool allow);
+
+/** @brief 姿态估计是否已成功初始化 */
+bool attitude_is_valid(void);
 
 #ifdef __cplusplus
 }

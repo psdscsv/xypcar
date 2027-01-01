@@ -23,4 +23,5 @@ idf_component_register(SRCS "led_manager.c"
                         driver
                         led_strip
                         esp_adc
+                        esp_timer
                         )

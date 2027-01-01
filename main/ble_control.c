@@ -1,7 +1,6 @@
 // ble_control.c
 #include "ble_control.h"
 #include "car_control.h"
-#include "attitude_control.h"
 #include "esp_log.h"
 #include "esp_bt.h"
 #include "esp_bt_main.h"
@@ -185,22 +184,31 @@ static void ble_watchdog_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(BLE_WD_PERIOD_MS));
 
         // 已连接但超过 BLE_CMD_TIMEOUT_MS 没收到有效控制包：
-        // App 松开摇杆后会停止发包，这里把目标速度/转向归零，保持平衡环继续工作。
+        // App 松开摇杆后会停止发包，这里把目标速度/转向归零；
+        // 新控制器在目标为零且轮子停住时会自动断输出（coast）。
         if (is_connected && !s_cmd_timeout_sent) {
             uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
             if ((uint32_t)(now - s_last_cmd_ms) >= BLE_CMD_TIMEOUT_MS) {
                 s_cmd_timeout_sent = true;
-                car_control_params_t zero_cmd = {
-                    .stop         = 0,
-                    .target_speed = 0.0f,
-                    .target_turn  = 0.0f,
-                    .pid_flag     = 0.0f,
-                    .pid_kp       = 0.0f,
-                    .pid_ki       = 0.0f,
-                    .pid_kd       = 0.0f,
-                };
-                car_control_update_params(&zero_cmd);
-                ESP_LOGW(TAG, "BLE command timeout (%d ms): target -> 0", BLE_CMD_TIMEOUT_MS);
+                // ESP-NOW 遥控器正在控制时，BLE 空闲超时不能把它的目标速度清零，
+                // 否则 App 遥控页面一空闲，ESP-NOW 遥控就会每 300ms 被短暂打断。
+                car_control_params_t cur_cmd;
+                car_control_get_params(&cur_cmd);
+                if (cur_cmd.source == CAR_CTRL_SOURCE_ESPNOW) {
+                    ESP_LOGD(TAG, "BLE idle while ESP-NOW is controlling, keep current target");
+                } else {
+                    car_control_params_t zero_cmd = {
+                        .stop         = 0,
+                        .target_speed = 0.0f,
+                        .target_turn  = 0.0f,
+                        .pid_flag     = 0.0f,
+                        .pid_kp       = 0.0f,
+                        .pid_ki       = 0.0f,
+                        .pid_kd       = 0.0f,
+                    };
+                    car_control_update_params(&zero_cmd);
+                    ESP_LOGW(TAG, "BLE command timeout (%d ms): target -> 0", BLE_CMD_TIMEOUT_MS);
+                }
             }
         }
 

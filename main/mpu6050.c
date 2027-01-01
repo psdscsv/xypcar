@@ -61,6 +61,9 @@ static float gyro_scale=131.0f;  // LSB/(°/s)
 // 陀螺仪零偏（校准用）
 static float gyro_bias[3] = {0, 0, 0};
 
+// 传感器初始化是否成功
+static bool s_ready = false;
+
 /**
  * @brief 写一个字节到 MPU6050 寄存器
  */
@@ -243,6 +246,7 @@ static inline void fix_rotation_90cw(int16_t *x, int16_t *y, int16_t *z)
 
 void mpu6050_init(void)
 {
+    s_ready = false;
     i2c_master_init();
     vTaskDelay(pdMS_TO_TICKS(10));
     if (!mpu6050_check())
@@ -252,6 +256,12 @@ void mpu6050_init(void)
         return;
     }
     mpu6050_config();
+    s_ready = true;
+}
+
+bool mpu6050_is_ready(void)
+{
+    return s_ready;
 }
 
 void mpu6050_read_accel(float *ax, float *ay, float *az)
@@ -265,6 +275,9 @@ void mpu6050_read_accel(float *ax, float *ay, float *az)
     int16_t raw_x = (int16_t)((buf[0] << 8) | buf[1]);
     int16_t raw_y = (int16_t)((buf[2] << 8) | buf[3]);
     int16_t raw_z = (int16_t)((buf[4] << 8) | buf[5]);
+
+    // 与 read_all 保持同一坐标系
+    fix_rotation_90cw(&raw_x, &raw_y, &raw_z);
 
     *ax = raw_x / accel_scale;
     *ay = raw_y / accel_scale;
@@ -283,19 +296,22 @@ void mpu6050_read_gyro(float *gx, float *gy, float *gz)
     int16_t raw_y = (int16_t)((buf[2] << 8) | buf[3]);
     int16_t raw_z = (int16_t)((buf[4] << 8) | buf[5]);
 
+    // 与 read_all 保持同一坐标系
+    fix_rotation_90cw(&raw_x, &raw_y, &raw_z);
+
     *gx = raw_x / gyro_scale - gyro_bias[0];
     *gy = raw_y / gyro_scale - gyro_bias[1];
     *gz = raw_z / gyro_scale - gyro_bias[2];
 }
 
-void mpu6050_read_all(float *ax, float *ay, float *az,
+bool mpu6050_read_all(float *ax, float *ay, float *az,
                       float *gx, float *gy, float *gz)
 {
     uint8_t buf[14];
     if (mpu6050_read_bytes(MPU6050_ACCEL_XOUT_H, buf, 14) != ESP_OK)
     {
         *ax = *ay = *az = *gx = *gy = *gz = 0;
-        return;
+        return false;
     }
     int16_t raw_ax = (int16_t)((buf[0] << 8) | buf[1]);
     int16_t raw_ay = (int16_t)((buf[2] << 8) | buf[3]);
@@ -314,6 +330,7 @@ void mpu6050_read_all(float *ax, float *ay, float *az,
     *gx = raw_gx / gyro_scale - gyro_bias[0];
     *gy = raw_gy / gyro_scale - gyro_bias[1];
     *gz = raw_gz / gyro_scale - gyro_bias[2];
+    return true;
 }
 
 void mpu6050_calibrate_gyro(void)
@@ -322,6 +339,7 @@ void mpu6050_calibrate_gyro(void)
     vTaskDelay(pdMS_TO_TICKS(100));
 
     float sum_x = 0, sum_y = 0, sum_z = 0;
+    int valid = 0;
     const int samples = 100;
     for (int i = 0; i < samples; i++)
     {
@@ -331,15 +349,25 @@ void mpu6050_calibrate_gyro(void)
             int16_t raw_x = (int16_t)((buf[0] << 8) | buf[1]);
             int16_t raw_y = (int16_t)((buf[2] << 8) | buf[3]);
             int16_t raw_z = (int16_t)((buf[4] << 8) | buf[5]);
+            /* 必须使用与 read_all 相同的坐标旋转，否则 X/Y 零偏会被张冠李戴 */
+            fix_rotation_90cw(&raw_x, &raw_y, &raw_z);
             sum_x += raw_x / gyro_scale;
             sum_y += raw_y / gyro_scale;
             sum_z += raw_z / gyro_scale;
+            valid++;
         }
         vTaskDelay(pdMS_TO_TICKS(5));
     }
-    gyro_bias[0] = sum_x / samples;
-    gyro_bias[1] = sum_y / samples;
-    gyro_bias[2] = sum_z / samples;
-    ESP_LOGI(TAG, "Gyro bias: X=%.2f, Y=%.2f, Z=%.2f (deg/s)",
-             gyro_bias[0], gyro_bias[1], gyro_bias[2]);
+    if (valid > 0)
+    {
+        gyro_bias[0] = sum_x / valid;
+        gyro_bias[1] = sum_y / valid;
+        gyro_bias[2] = sum_z / valid;
+    }
+    else
+    {
+        ESP_LOGE(TAG, "Gyro calibration failed: no valid samples");
+    }
+    ESP_LOGI(TAG, "Gyro bias: X=%.2f, Y=%.2f, Z=%.2f (deg/s), %d/%d samples",
+             gyro_bias[0], gyro_bias[1], gyro_bias[2], valid, samples);
 }

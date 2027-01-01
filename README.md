@@ -8,8 +8,8 @@
 | 部件 | 规格 / 说明 | 备注 |
 |------|-------------|------|
 | 主控板 | ESP32（含 BLE，如 ESP32-DevKitC / ESP32-WROOM-32） | 支持 BLE 4.2 |
-| 电机驱动 | DRV8833 | NSLEEP 接 GPIO3 |
-| 电机 ×2 | 带编码器（霍尔 / 光电） | 左右各一个 |
+| 电机驱动 | DRV8871 × 2（每路电机一片） | IN1/IN2 双输入，无使能脚，20kHz PWM |
+| 电机 ×2 | 带编码器（霍尔 / 光电），PPR=110 | 左右各一个，轮半径 0.1m |
 | 姿态传感器 | MPU6050 | I2C 接口 |
 | LED | WS2812（1 颗，GPIO48） | 板载即可 |
 | 电池 | 3.7V~8.4V 锂电池组 | 匹配电机额定电压 |
@@ -19,9 +19,9 @@
 
 | 功能 | GPIO | 说明 |
 |------|------|------|
-| 左电机 IN1 / IN2 | 4 / 5 | DRV8833 输入 |
-| 右电机 IN3 / IN4 | 6 / 7 | DRV8833 输入 |
-| DRV8833 NSLEEP | 3 | 拉高使能 |
+| 左电机 IN1 / IN2 | 4 / 5 | DRV8871 输入 |
+| 右电机 IN1 / IN2 | 6 / 7 | DRV8871 输入 |
+| 电池电压检测 | 3 | 47k/10k 分压 → ADC1_CH2（原使能脚） |
 | 左编码器 A / B | 8 / 9 | 上拉输入 |
 | 右编码器 A / B | 10 / 11 | 上拉输入 |
 | MPU6050 SDA | 1 | I2C |
@@ -29,6 +29,7 @@
 | WS2812 | 48 | 板载 LED |
 
 > ⚠️ 如需修改引脚，请同步修改 `motor_control.c` / `encoder.c` / `mpu6050.c` 中的宏定义。
+> 控制增益、方向符号、限幅等参数集中在 `main/control_config.h`，部分可在 App 在线调的默认值在 `main/car_control.c` 顶部。
 
 ### 1.3 软件环境
 
@@ -49,19 +50,23 @@
 
 目录结构应类似：
 ```
-esp32-car/
+xypcar/
 ├── CMakeLists.txt
-├── main.c
-├── ble_control.c / .h
-├── car_control.c / .h
-├── attitude_control.c / .h
-├── motor_control.c / .h
-├── encoder.c / .h
-├── mpu6050.c / .h
-├── led_manager.c / .h
-├── wifi_manager.c / web_control.c   ← 代码里未启用
-├── partitions.csv                   
-└── sdkconfig.defaults               
+├── main/
+│   ├── main.c
+│   ├── control_config.h             ← 新控制参数集中配置（调参看这里）
+│   ├── car_control.c / .h           ← 行驶控制：轮速 PI + 偏航 PI + 悬挂摆阻尼
+│   ├── attitude_control.c / .h      ← 姿态估计（互补滤波，不再做倒立摆平衡环）
+│   ├── motor_control.c / .h         ← DRV8871 电压模式驱动 + 电池电压采样
+│   ├── encoder.c / .h               ← 编码器计数 + 40ms 滑窗测速
+│   ├── mpu6050.c / .h               ← IMU 驱动
+│   ├── ble_control.c / .h
+│   ├── espnow_remote.c / .h
+│   ├── led_manager.c / .h
+│   └── wifi_manager.c / web_control.c   ← 代码里未启用
+├── components/
+├── partitions.csv
+└── sdkconfig
 ```
 
 ### 步骤 3：添加必要依赖组件
@@ -92,28 +97,21 @@ esp32-car/
 **正常启动日志示例**：
 
 ```
-I (376) MOTOR: DRV8833 enabled (NSLEEP=GPIO3)
+I (376) MOTOR: DRV8871 x2 ready: PWM 20000 Hz, 10-bit, Vbat=11.70V, invert L/R=0/1
 I (386) MPU6050: MPU6050 detected (WHO_AM_I=0x68)
-I (396) Encoder: Encoder initialized (4x quadrature), raw PPR=69
-I (396) LED: LED initialized on GPIO 48, 1 LEDs
-I (1136) MPU6050: Gyro bias: X=-5.26, Y=-0.92, Z=-2.74 (deg/s)
-I (1186) CarCtrl: Car control initialized.
-I (1286) BLECtrl: Service started, advertising...
-I (1296) BLECtrl: Advertising started (GAP cb)
-I (1306) MAIN: System ready.
+I (396) Encoder: Encoder ready: 4x quadrature, PPR=110, 440 counts/rev, r=0.100m
+I (1136) MPU6050: Gyro bias: X=..., Y=..., Z=... (deg/s), 100/100 samples
+I (1240) Attitude: Attitude ready: pitch=..., roll=... (comp alpha=0.980)
+I (1340) CarCtrl: Control initialized: speed PI + yaw-rate PI + swing damping (hanging pendulum)
+I (1440) BLECtrl: Service started, advertising...
+I (1450) BLECtrl: Advertising started (GAP cb)
+I (1460) MAIN: System ready.
 ```
 
 **必须看到 `MAIN: System ready.`**，否则说明初始化失败。
 
 > 📌 **按 `Ctrl + ]` 退出 monitor**。
 
-### 步骤 9：烧录后状态说明
-
-| 现象 | 含义 |
-|------|------|
-| **紫色闪 5 次** | MPU6050 未检测到 → 检查 I2C 接线（SDA=1, SCL=2） |
-| **绿灯慢闪** | 正常运行，等待手机连接 |
-| **彩虹灯流动** | 已连接手机，可以遥控 |
 
 ---
 
@@ -139,9 +137,7 @@ I (1306) MAIN: System ready.
 ### 4.1 开机顺序
 
 1. 先检查元器件是否插稳，方向是否正确，再打开小车电源，先开芯片开关，再开电机开关。两个可以间隔半秒开。
-2. 观察 LED：
-   - **绿灯闪烁** = 待连接
-   - **彩虹灯** = 已连接（正常使用状态）
+2. 观察 编码器LED，如果亮灯说明已经开机
 
 ### 4.2 手机连接 BLE
 
@@ -168,15 +164,16 @@ I (1306) MAIN: System ready.
 
 > **遥控前必须保证小车放在平整地面、** 且 MPU6050 已完成静止校准（上电后 3 秒内不要动小车）。
 
-### 4.4 自动导航（可选）
-**自动导航的控制参数没有调好，可以自行去设置-自动导航这里设置**
-1. 进入 **"自动行驶"** 页面
+### 4.4 GPS 路径点自动导航（含行人停车）
+1. 主界面进入 **"GPS 导航"** 页面
 2. 在**地图上长按**添加目标点，或点击 **"添加当前位置"**
 3. 至少添加 2 个点
-4. 点击 **"开始导航"**
-5. 小车将按纯跟踪算法（Pure Pursuit）自动追踪路径
+4. 确保已连接 BLE、已获取位置，并且相机/行人模型就绪
+5. 点击 **"开始导航"**（或按 ESP-NOW 遥控器 BOOT 键）
+6. 小车将按纯跟踪算法（Pure Pursuit）自动追踪路径
 
-> 导航过程中点击 **"停止"** 可立即停车。
+> 行人进入前方中央区域会立即自动停车，需确认安全后重新点击 **"开始导航"** 或按遥控器 BOOT 键。
+> 导航过程中点击 **"停止"** 可立即停车；离开页面也会自动停车。
 
 ### 4.5 路径点保存 / 加载
 
@@ -203,6 +200,12 @@ I (1306) MAIN: System ready.
 | 服务器地址 | 空 | 远程中转（一般无需设置） |
 
 > 🔧 修改完记得点 **"保存"** 按钮。
+
+> ⚠️ **App 的 PID 字段（`pid_flag/kp/ki/kd`）在当前姿态级联版本中不再写入控制器**，
+> 固件忽略它们；速度、转向目标仍正常下发。所有姿态环/速度环参数改
+> `main/control_config.h` 顶部的 `ATT_*` 宏后重新编译烧录。
+> 这样可以避免旧 App 的速度/姿态字段含义与当前级联不一致，造成“参数一调就失控/不动”。
+
 
 ---
 
@@ -237,31 +240,12 @@ I (1306) MAIN: System ready.
 2. 检查电池电压是否过低
 3. 若持续打转，进入设置调小 **"最大转向"**
 
-### Q5：红色 / 紫色 LED 闪烁
-
-| 颜色 | 含义 |
-|------|------|
-| **紫色闪 5 次** | MPU6050 检测失败 → 检查 I2C（GPIO1/GPIO2）接线和上拉电阻 |
-| **红色常亮** | 初始化完成（正常） |
-| **红灯闪** | 初始化失败 → 查看 monitor 日志定位问题 |
-
-### Q6：烧录报错 `A fatal error occurred: Failed to connect to ESP32`
+### Q5：烧录报错 `A fatal error occurred: Failed to connect to ESP32`
 
 1. 按一下 ESP32 板上的 **BOOT 键**，再点 flash
 2. 或先按住 **BOOT**，再按一下 **EN/RST**，松开 EN，再松开 BOOT
 3. 检查 USB 数据线是否为**数据线**（有些是纯充电线）
 4. 换一个 USB 口（避开前置 USB 或 USB 集线器）
-
-### Q7：编译报 `CMake Error: Could not find led_strip`
-
-在项目目录执行：
-
-```bash
-idf.py add-dependency "espressif/led_strip^2.5.0"
-idf.py fullclean
-idf.py build
-```
-
 
 ## 七、快速上手流程（TL;DR）
 
@@ -304,15 +288,93 @@ idf.py build
    - `target_turn = -(steer / 100) * 100 °/s`
    （与 BLE 协议符号约定一致；可在 `espnow_remote.c` 顶部修改 `REMOTE_MAX_SPEED_MS` / `REMOTE_MAX_TURN_DPS`）
 4. **掉线保护**：连续 300ms 收不到遥控包，若当前控制来源仍是 ESP-NOW，自动 `stop=1` 停车；若期间 BLE/Web 接管了控制则不会误停。
-5. **BLE 优先 / 遥控急停**：BLE 在 300ms 内持续下发控制时，ESP-NOW 摇杆和空闲包被忽略，模型导航不会被遥控器空闲值覆盖；BLE 停止约 300ms 后摇杆可接管。遥控器急停（`stop=1`）始终优先，并锁住 BLE 控制直到急停解除。急停期间整车保持停止，不会因 BLE 继续发包而恢复行驶。
-6. **模型导航启停**：遥控器 BOOT 键（GPIO9）产生导航切换脉冲，车端 `espnow_remote` 统计为 `NV` 计数；BLE 25Hz 遥测现在追加 `RS=<急停锁存>,NV=<计数>`（格式如 `S0.2,12.3V,RS=0,NV=4`）。手机 App 读取这两个字段来开始/停止模型导航。**需要同时烧录更新后的车端和遥控器固件**。
+5. **BLE 优先 / 遥控急停**：BLE 在 300ms 内下发非零运动或停止控制时，ESP-NOW 摇杆和空闲包被忽略，GPS 导航不会被遥控器空闲值覆盖；BLE 停止约 300ms 后摇杆可接管。App 遥控页面空闲时不再每 50ms 连续发 0 包。遥控器急停（`stop=1`）始终优先，并锁住 BLE 控制直到急停解除。急停期间整车保持停止，不会因 BLE 继续发包而恢复行驶。
+6. **导航启停**：遥控器 BOOT 键（GPIO9）产生导航切换脉冲，车端 `espnow_remote` 统计为 `NV` 计数；BLE 25Hz 遥测追加 `RS=<急停锁存>,NV=<计数>,D=<左累计>/<右累计>`（格式如 `L0.2,R0.2,12.3V,RS=0,NV=4,D=1.23/-1.24`）。手机 GPS 导航页读取这些字段来开始/停止导航及做融合定位。**需要同时烧录更新后的车端和遥控器固件**。
 7. 注意：ESP-NOW 固定使用 WiFi 信道 1。若启用 `wifi_init()` 的 Web 控制（目前注释掉），需要保持信道一致或不要同时使用。
-8. **空闲时轮子抖动**：只要链路连着，小车就持续处于自平衡闭环（`stop=0`）；链路断开才会 `stop=1` 断电机，所以看起来"断连就不颤"。
-   20ms 采样窗口下编码器 1 个脉冲≈0.114 m/s，原始速度直接进速度环（kp=25）会把量化噪声放大成 pitch 目标抖动。
-   已在 `attitude_control.c` 加入速度反馈低通 + 死区，并在停车时重置滤波状态、重启时同步编码器基准。
-   如仍抖动，可调 `attitude_control.c` 顶部的 `SPEED_FEEDBACK_LPF_ALPHA`（0.2 → 0.1，更平滑）和 `CURRENT_SPEED_DEADBAND`（0.03 → 0.05，更大死区），或微调 `PITCH_P_DEFAULT` / `PITCH_D_DEFAULT`。
+8. **空闲时轮子抖动**：新控制器在目标速度和偏航都为 0、且轮子基本停住时直接让 H 桥 coast（无输出），
+   所以空闲不会有速度环被编码器量化噪声驱动的抖动。链路断开、急停、倾倒时同样 coast。
+   测速改为 40ms 滑窗差分 + 一阶低通，详见 `encoder.c` 和 `control_config.h` 的 `ENCODER_SPEED_*`。
+   若行驶中低速仍有顿挫，可减小 `WHEEL_SPEED_KP` 或增大 `ENCODER_SPEED_WINDOW_MS`（会增加延迟）。
 
 ---
+
+## 九、控制架构与调参（姿态级联）
+
+### 9.1 结构
+
+本车是重心在轮轴下方的悬挂摆。前进加速时车体向后仰；实测**车头向下倾斜时 `pitch` 为负**，也就是：
+
+> **`pitch` 正值 = 车体后仰，`pitch` 负值 = 车头前倾。**
+
+因此速度外环和俯仰内环必须用“后仰为正”的符号：
+
+```
+目标速度误差 → 速度 PI → 期望俯仰角 pitch_tgt（限幅）
+                              ↓
+实际 pitch、陀螺仪 pitch_rate → 俯仰 PD → 左右轮同向力矩
+```
+
+前进时速度误差为正 → `pitch_tgt` 为正（要求车体后仰）→ 轮子给正向力矩 → 车体后仰、车辆前进。
+速度接近目标后 `pitch_tgt` 自动回到 0；陀螺仪俯仰角速度作为 D 项，抑制车体越过期望角。
+**不要为了“前倾为正”去改 `IMU_PITCH_SIGN`**，否则闭环符号会变成正反馈。
+
+外环不再对目标速度做斜坡；加速度由 `ATT_MAX_PITCH_DEG` 限制，俯仰内环用陀螺仪控制姿态，避免车体摆过头。期望俯仰角本身还有 120°/s 的斜率限制（`ATT_MAX_PITCH_RATE_DPS`），并沿用旧版的内环 60% / 差速 40% / 最终 70% 限幅，避免一开始就要求 30° 后仰导致满力甩车。
+
+### 9.2 控制框图
+
+```
+目标速度 → 速度 PI → 期望俯仰角（限幅） ─────────────┐
+目标偏航 → 偏航 P → 左右差速 ───────────────────────┤
+                                                     ├→ 混控 → 输出比例 0.5 → 死区补偿 → 电机百分比
+ pitch 角 ──┐                                        │
+ 陀螺仪 pitch_rate ─→ 俯仰 PD（P=角度误差，D=角速度） ─┘
+```
+
+- **速度外环 PI**：误差单位 m/s，输出单位度。默认 `ATT_SPEED_KP_DEG_PER_MS=14`、`ATT_SPEED_KI_DEG_PER_MS2=6`。目标或换向时清积分；制动时速度误差限幅 1 m/s，反向滑行时俯仰角限幅 15°。
+- **俯仰内环 PD**：`pitch_corr = ATT_PITCH_KP_PCT_PER_DEG * (pitch_tgt - pitch) - ATT_PITCH_KD_PCT_PER_DPS * pitch_rate`。D 项直接用陀螺仪俯仰角速度，`IMU_PITCH_RATE_LPF_ALPHA=1.0` 不做额外低通（旧版稳定做法）。
+- **偏航外环 P**：默认 `ATT_YAW_KP_PCT_PER_DPS=0.25`，差速限幅 40%。
+- **输出**：俯仰内环输出限幅 60%，偏航差速限幅 40%，混控后乘 `ATT_OUTPUT_SCALE=1.0`，最终限幅 70%。
+- **死区补偿**：只在命令超过 10% 后补偿到至少 30%；10% 以下的微调命令线性输出，不再把 1~5% 的修正强行补到 31%，避免平衡点附近 bang-bang。
+- **低速起步补偿**：目标速度 >0.1 m/s、两轮都低于 0.03 m/s 持续 200ms 时，在最终百分比上叠加一个最高 25% 的同向 boost（40%/s 上升，起步后 80%/s 撤除）。它不冻结速度外环和俯仰内环；解决地面 1m/s 静摩擦顶不开、车体先后仰的问题。
+- **安全**：沿用倾角 >70° 断开、回到 20° 内稳定 0.5s 恢复；超速锁存阈值为“最大速度 + 2.0”（当前最大 3.0 → 5.0 m/s），避免目标 3 m/s 时稍微超调就误锁存。IMU 失效/急停仍 coast。
+- **怠速**：目标为零且轮子停住时 coast；有目标速度或转向时姿态环才工作。
+
+### 9.3 关键参数
+
+全部在 `main/control_config.h` 顶部，改完重新编译烧录：
+
+| 宏 | 默认 | 单位/含义 | 调整方向 |
+|----|------|-----------|----------|
+| `ATT_SPEED_KP_DEG_PER_MS` | 14.0 | 速度外环 P，°/(m/s) | 起步太猛/车体后仰过大 → 减小；反应迟钝 → 增大 |
+| `ATT_SPEED_KI_DEG_PER_MS2` | 6.0 | 速度外环 I，°/(m/s·s) | 稳速有静差 → 增大；到速后来回摇 → 减小 |
+| `ATT_MAX_PITCH_DEG` | 30.0 | 期望后仰角限幅 ° | 起步/倾角过大 → 降到 20~25；太肉 → 慢慢增大，不要超过 40 |
+| `ATT_MAX_PITCH_RATE_DPS` | 120.0 | 期望俯仰角变化率上限 °/s | 起步甩头 → 降到 80~100；太肉 → 慢慢增大 |
+| `ATT_PITCH_OUT_LIMIT_PERCENT` | 60.0 | 俯仰内环输出限幅 % | 车体摆动过大 → 降到 45~50；不够力 → 慢慢增大，不要回到 100 |
+| `ATT_YAW_DIFF_LIMIT_PERCENT` | 40.0 | 转向差速限幅 % | 原地打转/横甩 → 减小；转向无力 → 增大 |
+| `ATT_PITCH_KP_PCT_PER_DEG` | 2.2 | 俯仰内环 P，%/° | 车体回正慢 → 增大；高频抖 → 减小 |
+| `ATT_PITCH_KD_PCT_PER_DPS` | 0.1 | 俯仰内环 D，%/(°/s)（陀螺仪） | 车体摆过头 → 增大到 0.15~0.2；抖动 → 减小 |
+| `ATT_OUTPUT_SCALE` | 1.0 | 总输出比例 | 旧稳定版不缩放；1m/s 顶不开静摩擦 → 保持 1；明显甩车 → 降到 0.8~0.9 |
+| `ATT_YAW_KP_PCT_PER_DPS` | 0.25 | 偏航 P，%/(°/s) | 转向迟钝 → 增大；原地转来回摆 → 减小 |
+| `ATT_DEADZONE_ENABLE` | 1 | 是否启用旧电机低命令死区补偿 | 低速抖/一冲一冲 → 先试 0；静摩擦大不出力 → 保持 1 |
+| `ATT_DEADZONE_PERCENT` | 30.0 | 电机死区百分比 | 起步需要至少约 30% 才转，按实车调整 |
+| `ATT_MAX_OUTPUT_PERCENT` | 70.0 | 最终百分比限幅 | 旧版稳定值；保持 70，不要为了加速随意拉高 |
+| `ATT_START_BOOST_PERCENT` | 25.0 | 低速静止时额外叠加的电机百分比 | 地面 1m/s 仍不动 → 适量加；起步一冲/倾角大 → 减小 |
+| `ATT_START_BOOST_UP_PERCENT_PER_S` | 40.0 | 起步 boost 上升斜率 %/s | 顶得太慢 → 增大；起冲 → 减小 |
+| `ATT_START_DETECT_MS` | 200 | 判定“目标有速度但两轮没动”的时间 ms | 起步延迟太久 → 减小 |
+
+### 9.4 首次测试顺序
+
+1. **架空**，只给很小目标（0.5~1.0 m/s）；确认轮子朝前，且日志中 `pitch_tgt` 为正时车体向**后**仰。
+2. 确认俯仰符号：手把车头向下压，`pitch` 应变负；这是当前实测约定，**不要改成正**。
+3. 确认偏航：车体逆时针（左转）时 `yaw` 为正；右转输入应产生负目标。
+4. 落地先试 1.0 m/s，再试 2.0 m/s；1.0 m/s 起步时会看到俯仰角先增大、随后在 boost 作用下轮子开始动，这是静摩擦补偿在起作用。确认姿态环稳定后再加速。
+5. 如果 2 m/s 车体后仰过大或来回摆：先确认 `ATT_MAX_OUTPUT_PERCENT` 没有超过 70%，再减小 `ATT_MAX_PITCH_DEG`（20~25）或 `ATT_MAX_PITCH_RATE_DPS`，或减小速度 P / 增大俯仰 D。**不要把 `IMU_PITCH_SIGN` 改成正向**。
+6. 如果起步无力：确认 `IMU_PITCH_RATE_LPF_ALPHA=1.0`、俯仰内环限幅没有被降得太低；再按实际死区调 `ATT_DEADZONE_PERCENT`。若平衡点附近一冲一冲，说明 10% 以下又被补偿了，应检查死区映射。
+7. 这一版的姿态内环直接使用原始陀螺仪角速度，不再用 0.3 的低通；编码器仍保留 40ms 滑窗，若速度环明显滞后再考虑改回 20ms。
+
+> 注意：`car_control.c` 的调试日志已改为 `pitch_tgt / pitch / rate / out%`，不再是旧速度环的 `vref/u` 格式。串口在电机 PWM 启动后仍可能因硬件干扰断开，可以临时架空/断电机电测。
+
+> 本版本不再把 App 的 PID 字段映射到控制参数；参数改 `control_config.h` 后重新编译。
 
 ## 附录：重要参数速查
 
@@ -323,9 +385,11 @@ idf.py build
 | BLE 特征 UUID | `0000FFE1-0000-1000-8000-00805F9B34FB` |
 | 控制包长度 | 25 字节（Header 0xA5 / Footer 0x5A） |
 | 控制包频率 | 20 ms / 次（50 Hz） |
-| 编码器上报频率 | 40 ms / 次（25 Hz，格式 `D:<左m>,<右m>`） |
-| 速度上限 | 6.0 m/s（固件硬限制） |
-| 满摇杆对应速度 | 设置页"最大速度"（默认 2.2 m/s） |
+| 遥测上报频率 | 40 ms / 次（25 Hz）；`L<左m/s>,R<右m/s>,<电压>V,RS=<急停锁存>,NV=<计数>,D=<左累计m>/<右累计m>`，D 与 L/R 同帧供 GPS 融合定位 |
+| 速度上限 | 3.0 m/s（固件硬限制；App 满杆可到 2.0 m/s，ESP-NOW 遥控器满杆 1.0 m/s） |
+| 满摇杆对应速度 | App 按 `sp/100`（如 2.0 m/s 对应 sp=200）；ESP-NOW `throttle/100 × REMOTE_MAX_SPEED_MS` |
+| 电机驱动 | DRV8871 × 2，20kHz PWM，10bit |
+| 控制周期 | 20 ms（50 Hz） |
 
 ---
 

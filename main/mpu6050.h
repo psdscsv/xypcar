@@ -16,19 +16,20 @@ extern "C"
     // 初始化 MPU6050（配置 I2C 总线、唤醒传感器、设置量程）
     void mpu6050_init(void);
 
-    // 读取三轴加速度数据（单位：g）
-    // 结果存储在 accel_x, accel_y, accel_z 中，范围约 ±2g / ±4g / ±8g / ±16g（取决于配置）
+    // 传感器是否在线（初始化成功）
+    bool mpu6050_is_ready(void);
+
+    // 读取三轴加速度数据（单位：g，已做安装旋转修正）
     void mpu6050_read_accel(float *ax, float *ay, float *az);
 
-    // 读取三轴角速度数据（单位：度/秒）
-    // 结果存储在 gyro_x, gyro_y, gyro_z 中，范围约 ±250 / ±500 / ±1000 / ±2000 dps（取决于配置）
+    // 读取三轴角速度数据（单位：度/秒，已扣除零偏并做安装旋转修正）
     void mpu6050_read_gyro(float *gx, float *gy, float *gz);
 
-    // 同时读取加速度和角速度
-    void mpu6050_read_all(float *ax, float *ay, float *az,
+    // 同时读取加速度和角速度。返回 true 表示本次 I2C 读取成功。
+    bool mpu6050_read_all(float *ax, float *ay, float *az,
                           float *gx, float *gy, float *gz);
 
-    // 校准陀螺仪（读取 100 次求平均，减去零偏）
+    // 校准陀螺仪（读取 100 次求平均，减去零偏；校准期间保持静止）
     void mpu6050_calibrate_gyro(void);
 
 #ifdef __cplusplus
